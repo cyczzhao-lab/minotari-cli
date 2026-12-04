@@ -11,7 +11,7 @@ use tari_transaction_components::{
     helpers::borsh::SerializedSize,
     tari_amount::MicroMinotari,
     transaction_components::{
-        OutputFeatures,
+        MAX_TRANSACTION_OUTPUTS, OutputFeatures,
         covenants::Covenant,
         memo_field::{MemoField, TxType},
     },
@@ -22,9 +22,9 @@ use crate::http::WalletHttpClient;
 use crate::{
     db::{self, AccountRow, SqlitePool},
     transactions::{
-        fund_locker::MIN_FEE_PER_GRAM,
-        input_selector::InputSelector,
-        one_sided_transaction::{Recipient, sender_address_for_sizing},
+        fund_locker::{MIN_FEE_PER_GRAM, validate_fee_per_gram},
+        input_selector::{InputSelector, UtxoSelectionError},
+        one_sided_transaction::{Recipient, check_recipient_networks, sender_address_for_sizing},
     },
 };
 
@@ -83,6 +83,14 @@ impl FeeEstimator {
         confirmation_window: u64,
         estimated_output_size: Option<usize>,
     ) -> Result<Vec<FeeEstimateResult>> {
+        if amount == MicroMinotari::zero() {
+            return Err(anyhow!("Amount must be greater than zero"));
+        }
+        let max_outputs = MAX_TRANSACTION_OUTPUTS.saturating_sub(1);
+        if num_outputs == 0 || num_outputs > max_outputs {
+            return Err(anyhow!("num_outputs must be between 1 and {max_outputs}"));
+        }
+
         let conn = self.db_pool.get()?;
 
         let account: AccountRow = db::get_account_by_name(&conn, account_name)?
@@ -111,39 +119,57 @@ impl FeeEstimator {
         let medium_fee = medium_fee.max(MIN_FEE_PER_GRAM);
         let slow_fee = slow_fee.max(MIN_FEE_PER_GRAM);
 
-        let input_selector = InputSelector::new(account.id, confirmation_window);
-
-        let selection =
-            input_selector.fetch_unspent_outputs(&conn, amount, num_outputs, fast_fee, estimated_output_size)?;
-
-        let input_count = selection.utxos.len();
-        let total_outputs = if selection.requires_change_output {
-            num_outputs
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("Too many outputs to estimate a fee for"))?
-        } else {
-            num_outputs
-        };
-
         let output_size = match estimated_output_size {
             Some(sz) => sz,
             None => estimated_output_size_for_send(0, num_outputs, &TariAddress::default())?,
         };
+        let input_selector = InputSelector::new(account.id, confirmation_window);
 
-        let results = [
+        let mut results = Vec::with_capacity(3);
+        let mut first_selection_error: Option<UtxoSelectionError> = None;
+        for (priority, fee_per_gram) in [
             (FeePriority::Slow, slow_fee),
             (FeePriority::Medium, medium_fee),
             (FeePriority::Fast, fast_fee),
-        ]
-        .into_iter()
-        .map(|(priority, fee_per_gram)| {
-            self.calculate_single_estimate(priority, fee_per_gram, amount, input_count, total_outputs, output_size)
-        })
-        .collect::<Result<Vec<_>>>()?;
+        ] {
+            match input_selector.fetch_unspent_outputs(&conn, amount, num_outputs, fee_per_gram, estimated_output_size)
+            {
+                Ok(selection) => {
+                    let input_count = selection.utxos.len();
+                    let total_outputs = if selection.requires_change_output {
+                        num_outputs
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow!("Too many outputs to estimate a fee for"))?
+                    } else {
+                        num_outputs
+                    };
+                    results.push(self.calculate_single_estimate(
+                        priority,
+                        fee_per_gram,
+                        amount,
+                        input_count,
+                        total_outputs,
+                        output_size,
+                    )?);
+                },
+                Err(
+                    err @ (UtxoSelectionError::InsufficientFunds { .. }
+                    | UtxoSelectionError::FundsPending { .. }
+                    | UtxoSelectionError::ChangeNotAffordable { .. }
+                    | UtxoSelectionError::TooManyInputs { .. }),
+                ) => {
+                    first_selection_error.get_or_insert(err);
+                },
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if results.is_empty() {
+            return Err(first_selection_error.map_or_else(|| anyhow!("No fee estimates available"), Into::into));
+        }
 
         trace!(
             account = account_name,
-            inputs = input_count;
+            estimates = results.len();
             "Calculated fee estimates"
         );
 
@@ -167,15 +193,18 @@ impl FeeEstimator {
         fee_per_gram: MicroMinotari,
         confirmation_window: u64,
     ) -> Result<SendAllEstimate> {
-        let conn = self.db_pool.get()?;
-        let account: AccountRow = db::get_account_by_name(&conn, account_name)?
-            .ok_or_else(|| anyhow!("Account with name '{}' not found", account_name))?;
-
+        validate_fee_per_gram(fee_per_gram)?;
         let recipient = Recipient {
             address: address.clone(),
             amount: MicroMinotari::zero(),
             payment_id: payment_id.map(str::to_string),
         };
+        check_recipient_networks(std::slice::from_ref(&recipient), network)?;
+
+        let conn = self.db_pool.get()?;
+        let account: AccountRow = db::get_account_by_name(&conn, account_name)?
+            .ok_or_else(|| anyhow!("Account with name '{}' not found", account_name))?;
+
         let (recipient_output_size, change_output_size) = one_sided_output_sizes(&[recipient], network)?;
         let input_selector = InputSelector::new(account.id, confirmation_window);
         let selection =
@@ -608,5 +637,201 @@ mod tests {
         for estimate in estimates {
             assert_eq!(estimate.fee_per_gram, MIN_FEE_PER_GRAM, "{:?}", estimate.priority);
         }
+    }
+
+    #[tokio::test]
+    async fn estimate_fees_selects_per_priority_and_keeps_affordable_tiers() {
+        use crate::db::{create_account, get_account_by_name, init_db, insert_scanned_tip_block};
+        use crate::transactions::fund_locker::FundLocker;
+        use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+        use rusqlite::named_params;
+        use tari_common_types::seeds::cipher_seed::CipherSeed;
+        use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey};
+        use tari_script::ExecutionStack;
+        use tari_transaction_components::key_manager::TariKeyId;
+        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+        use tari_transaction_components::transaction_components::{
+            EncryptedData, TransactionOutputVersion, WalletOutput,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = init_db(dir.path().join("fees_tiers.db")).expect("init db");
+        let account_id = {
+            let conn = pool.get().expect("conn");
+            let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+            create_account(&conn, "default", &wallet, "password").unwrap();
+            let account_id = get_account_by_name(&conn, "default").unwrap().unwrap().id;
+            insert_scanned_tip_block(&conn, account_id, 200, &[0u8; 32]).expect("tip");
+            for (idx, value) in [(1u8, 12_000u64), (2u8, 5_000u64)] {
+                let output = WalletOutput::new_from_parts(
+                    TransactionOutputVersion::default(),
+                    MicroMinotari::from(value),
+                    TariKeyId::default(),
+                    OutputFeatures::default(),
+                    TariScript::default(),
+                    ExecutionStack::default(),
+                    TariKeyId::default(),
+                    CompressedPublicKey::default(),
+                    ComAndPubSignature::default(),
+                    0,
+                    Covenant::default(),
+                    EncryptedData::default(),
+                    MicroMinotari::from(0),
+                    None,
+                    MemoField::new_empty(),
+                    FixedHash::from([idx; 32]),
+                    Default::default(),
+                );
+                conn.execute(
+                    r#"
+                    INSERT INTO outputs (
+                        account_id, tx_id, output_hash, mined_in_block_height, mined_in_block_hash, value,
+                        mined_timestamp, wallet_output_json, status, confirmed_height, confirmed_hash, is_burn, maturity
+                    ) VALUES (:account_id, :tx_id, :hash, 100, :hash, :val, :ts, :json, 'UNSPENT', 100, :hash, 0, 0)
+                    "#,
+                    named_params! {
+                        ":account_id": account_id,
+                        ":tx_id": i64::from(idx),
+                        ":hash": vec![idx; 32],
+                        ":val": i64::try_from(value).unwrap(),
+                        ":ts": chrono::Utc::now(),
+                        ":json": serde_json::to_string(&output).unwrap(),
+                    },
+                )
+                .expect("output");
+            }
+            account_id
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/get_mempool_fee_per_gram_stats"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stats": [
+                    { "order": 0, "min_fee_per_gram": 50, "avg_fee_per_gram": 50, "max_fee_per_gram": 50 },
+                    { "order": 1, "min_fee_per_gram": 5, "avg_fee_per_gram": 5, "max_fee_per_gram": 5 },
+                    { "order": 2, "min_fee_per_gram": 1, "avg_fee_per_gram": 1, "max_fee_per_gram": 1 },
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let amount = MicroMinotari(11_500);
+        let estimator = FeeEstimator::new(pool.clone(), server.uri());
+        let estimates = estimator
+            .estimate_fees("default", amount, 1, 100, None)
+            .await
+            .expect("slow and medium are affordable even though fast (50 uT/g) is not");
+
+        assert_eq!(
+            estimates.len(),
+            2,
+            "expected Slow and Medium estimates, got: {estimates:?}"
+        );
+        let slow = estimates.first().expect("slow");
+        let medium = estimates.get(1).expect("medium");
+        assert_eq!(slow.priority, FeePriority::Slow);
+        assert_eq!(slow.input_count, 1, "slow (1 uT/g) fits in the single 12,000 uT UTXO");
+        assert_eq!(medium.priority, FeePriority::Medium);
+        assert_eq!(medium.input_count, 2, "medium (5 uT/g) requires both UTXOs");
+
+        // Each quoted fee matches the reservation `FundLocker::lock` takes at that rate.
+        let mut conn = pool.get().expect("conn");
+        let binding = IdempotencyBinding::new(
+            None,
+            IdempotencyOperation::LockFunds,
+            RequestFingerprint::new(IdempotencyOperation::LockFunds),
+        );
+        let slow_lock = FundLocker::new()
+            .lock(
+                &mut conn,
+                account_id,
+                amount,
+                1,
+                slow.fee_per_gram,
+                None,
+                binding,
+                60,
+                100,
+            )
+            .expect("slow lock");
+        assert_eq!(slow.estimated_fee, slow_lock.fee_with_change);
+        crate::transactions::fund_locker::release_reservation(&conn, &slow_lock.reservation_id);
+
+        let binding_med = IdempotencyBinding::new(
+            None,
+            IdempotencyOperation::LockFunds,
+            RequestFingerprint::new(IdempotencyOperation::LockFunds),
+        );
+        let med_lock = FundLocker::new()
+            .lock(
+                &mut conn,
+                account_id,
+                amount,
+                1,
+                medium.fee_per_gram,
+                None,
+                binding_med,
+                60,
+                100,
+            )
+            .expect("medium lock");
+        assert_eq!(medium.estimated_fee, med_lock.fee_with_change);
+        crate::transactions::fund_locker::release_reservation(&conn, &med_lock.reservation_id);
+
+        // When even Slow is unaffordable, the selection error is propagated.
+        estimator
+            .estimate_fees("default", MicroMinotari(20_000), 1, 100, None)
+            .await
+            .expect_err("unaffordable across all tiers");
+    }
+
+    #[test]
+    fn estimate_fees_send_all_rejects_zero_fee_and_invalid_recipient() {
+        use crate::transactions::{burn::tests::setup_funded_account, fund_locker::FeePerGramTooLow};
+        use tari_common_types::tari_address::TariAddressFeatures;
+        use tari_common_types::types::{CompressedPublicKey, PrivateKey};
+
+        let (pool, _account, _temp) = setup_funded_account(1_000_000);
+        let estimator = FeeEstimator::new(pool, "http://127.0.0.1:1".to_string());
+        let view_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(7u64));
+        let spend_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(9u64));
+        let valid = TariAddress::new_dual_address(
+            view_pk.clone(),
+            spend_pk.clone(),
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .expect("valid");
+
+        let zero_err = estimator
+            .estimate_fees_send_all("test", Network::LocalNet, &valid, None, MicroMinotari(0), 100)
+            .expect_err("zero fee_per_gram must be rejected");
+        assert!(zero_err.downcast_ref::<FeePerGramTooLow>().is_some(), "got: {zero_err}");
+
+        let mainnet = TariAddress::new_dual_address(
+            view_pk,
+            spend_pk.clone(),
+            Network::MainNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .expect("mainnet");
+        estimator
+            .estimate_fees_send_all("test", Network::LocalNet, &mainnet, None, MicroMinotari(5), 100)
+            .expect_err("wrong-network recipient must be rejected");
+
+        let single = TariAddress::new_single_address(
+            spend_pk,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+        )
+        .expect("single");
+        estimator
+            .estimate_fees_send_all("test", Network::LocalNet, &single, None, MicroMinotari(5), 100)
+            .expect_err("single-key recipient must be rejected");
     }
 }

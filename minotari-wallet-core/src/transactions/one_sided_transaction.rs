@@ -45,6 +45,7 @@ use crate::transactions::fee_estimator::one_sided_output_sizes;
 use crate::transactions::fund_locker::validate_fee_per_gram;
 use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
 use crate::transactions::input_selector::map_change_required_error;
+use crate::utils::crypto::is_identity_public_key;
 use crate::{db::AccountRow, transactions::fund_locker::LockFundsResult};
 use anyhow::anyhow;
 use log::info;
@@ -58,6 +59,7 @@ use tari_transaction_components::offline_signing::models::PaymentRecipient;
 use tari_transaction_components::{
     TransactionBuilder,
     consensus::ConsensusConstantsBuilder,
+    fee::Fee,
     offline_signing::{models::PrepareOneSidedTransactionForSigningResult, prepare_one_sided_transaction_for_signing},
     tari_amount::MicroMinotari,
     transaction_components::{MAX_TRANSACTION_OUTPUTS, MemoField, OutputFeatures, memo_field::TxType},
@@ -193,16 +195,45 @@ pub fn total_recipient_amount(recipients: &[Recipient], network: Network) -> Res
     Ok(total)
 }
 
-/// Fails when any recipient's address is for a network other than `network`:
-/// a payment there could never be received.
+/// Validates that `address` can receive a one-sided payment on `network`:
+/// - its network matches `network`;
+/// - it is a dual address carrying a public view key for stealth derivation;
+/// - its features include [`TariAddressFeatures::ONE_SIDED`];
+/// - neither its public view key nor its public spend key is the Ristretto identity element.
+pub fn validate_one_sided_recipient(address: &TariAddress, network: Network) -> Result<(), anyhow::Error> {
+    let address_network = address.network();
+    if address_network != network {
+        return Err(anyhow!(
+            "Recipient address is for {address_network}, but this wallet is on {network}"
+        ));
+    }
+    let Some(public_view_key) = address.public_view_key() else {
+        return Err(anyhow!(
+            "Recipient address has no view key (single-key address) and cannot receive a one-sided payment"
+        ));
+    };
+    if !address.features().contains(TariAddressFeatures::ONE_SIDED) {
+        return Err(anyhow!("Recipient address does not support one-sided payments"));
+    }
+    if is_identity_public_key(public_view_key) {
+        return Err(anyhow!(
+            "Recipient address view key is the identity element; funds sent to it cannot be safely recovered"
+        ));
+    }
+    if is_identity_public_key(address.public_spend_key()) {
+        return Err(anyhow!(
+            "Recipient address spend key is the identity element; funds sent to it cannot be safely recovered"
+        ));
+    }
+    Ok(())
+}
+
+/// Fails when any recipient's address cannot receive a one-sided payment on `network`
+/// (wrong network, single-key address without a view key, interactive-only features,
+/// or an identity public key).
 pub fn check_recipient_networks(recipients: &[Recipient], network: Network) -> Result<(), anyhow::Error> {
     for recipient in recipients {
-        let address_network = recipient.address.network();
-        if address_network != network {
-            return Err(anyhow!(
-                "Recipient address is for {address_network}, but this wallet is on {network}"
-            ));
-        }
+        validate_one_sided_recipient(&recipient.address, network)?;
     }
     Ok(())
 }
@@ -368,6 +399,12 @@ impl OneSidedTransaction {
             return Err(anyhow!("No recipients provided"));
         }
         validate_fee_per_gram(fee_per_gram)?;
+        check_recipient_networks(&recipients, self.network)?;
+        let total_amount = total_recipient_amount(&recipients, self.network)?;
+        if locked_funds.utxos.is_empty() {
+            return Err(anyhow!("No locked UTXOs provided for transaction inputs"));
+        }
+        let (recipients_size, change_size) = one_sided_output_sizes(&recipients, self.network)?;
 
         info!(
             target: "audit",
@@ -379,6 +416,30 @@ impl OneSidedTransaction {
 
         let key_manager = account.get_key_manager(&self.password)?;
         let consensus_constants = ConsensusConstantsBuilder::new(self.network).build();
+        let fee_calc = Fee::new(*consensus_constants.transaction_weight_params());
+        let fee_without_change = fee_calc.calculate(
+            fee_per_gram,
+            1,
+            locked_funds.utxos.len(),
+            recipients.len(),
+            recipients_size,
+        );
+        let change_fee = fee_calc.calculate(fee_per_gram, 0, 0, 1, change_size);
+        let required_input_total = total_amount
+            .checked_add(fee_without_change)
+            .and_then(|v| v.checked_add(change_fee))
+            .and_then(|v| v.checked_add(MicroMinotari(1)))
+            .ok_or_else(|| anyhow!("Total required transaction amount overflows"))?;
+        let total_input_value = locked_funds
+            .utxos
+            .iter()
+            .try_fold(MicroMinotari::zero(), |acc, utxo| acc.checked_add(utxo.value()))
+            .ok_or_else(|| anyhow!("Total locked input value overflows"))?;
+        if total_input_value < required_input_total {
+            return Err(anyhow!(
+                "Locked UTXOs ({total_input_value}) do not cover recipients, fee, and required change ({required_input_total})"
+            ));
+        }
         let mut tx_builder = TransactionBuilder::new(consensus_constants, key_manager.clone(), self.network)?;
 
         tx_builder.with_fee_per_gram(fee_per_gram);
@@ -444,10 +505,12 @@ mod tests {
 
     #[test]
     fn a_recipient_on_another_network_is_refused() {
+        let view_pk = CompressedPublicKey::from_secret_key(&tari_common_types::types::PrivateKey::from(7u64));
+        let spend_pk = CompressedPublicKey::from_secret_key(&tari_common_types::types::PrivateKey::from(9u64));
         let on = |network| Recipient {
             address: TariAddress::new_dual_address(
-                tari_common_types::types::CompressedPublicKey::default(),
-                tari_common_types::types::CompressedPublicKey::default(),
+                view_pk.clone(),
+                spend_pk.clone(),
                 network,
                 tari_common_types::tari_address::TariAddressFeatures::create_one_sided_only(),
                 None,
@@ -460,6 +523,178 @@ mod tests {
         let err = check_recipient_networks(&[on(Network::LocalNet), on(Network::MainNet)], Network::LocalNet)
             .expect_err("another network");
         assert!(err.to_string().contains("this wallet is on"), "got: {err}");
+    }
+
+    #[test]
+    fn non_one_sided_or_keyless_or_identity_recipients_are_refused() {
+        use tari_common_types::types::PrivateKey;
+        let view_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(7u64));
+        let spend_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(9u64));
+        let wrap = |address| Recipient {
+            address,
+            amount: MicroMinotari(1_000),
+            payment_id: None,
+        };
+
+        let single = TariAddress::new_single_address(
+            spend_pk.clone(),
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+        )
+        .expect("single address");
+        check_recipient_networks(&[wrap(single)], Network::LocalNet)
+            .expect_err("single-key address has no view key for one-sided stealth derivation");
+
+        let interactive_only = TariAddress::new_dual_address(
+            view_pk.clone(),
+            spend_pk.clone(),
+            Network::LocalNet,
+            TariAddressFeatures::create_interactive_only(),
+            None,
+        )
+        .expect("interactive address");
+        check_recipient_networks(&[wrap(interactive_only)], Network::LocalNet)
+            .expect_err("interactive-only address does not accept one-sided payments");
+
+        let identity_view = TariAddress::new_dual_address(
+            CompressedPublicKey::default(),
+            spend_pk.clone(),
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .expect("identity view address");
+        check_recipient_networks(&[wrap(identity_view)], Network::LocalNet)
+            .expect_err("identity view key must be refused");
+
+        let identity_spend = TariAddress::new_dual_address(
+            view_pk.clone(),
+            CompressedPublicKey::default(),
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .expect("identity spend address");
+        check_recipient_networks(&[wrap(identity_spend)], Network::LocalNet)
+            .expect_err("identity spend key must be refused");
+
+        let valid =
+            TariAddress::new_dual_address_with_default_features(view_pk, spend_pk, Network::LocalNet).expect("valid");
+        check_recipient_networks(&[wrap(valid)], Network::LocalNet).expect("dual address with one-sided feature");
+    }
+
+    #[test]
+    fn create_unsigned_transaction_validates_recipients_and_locked_inputs() {
+        use crate::transactions::{burn::tests::setup_funded_account, fund_locker::FundLocker};
+        use tari_common_types::types::PrivateKey;
+
+        let fee = MicroMinotari(5);
+        let (pool, account, _temp) = setup_funded_account(10_000);
+        let view_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(7u64));
+        let spend_pk = CompressedPublicKey::from_secret_key(&PrivateKey::from(9u64));
+        let valid_address = TariAddress::new_dual_address(
+            view_pk,
+            spend_pk.clone(),
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .expect("valid address");
+
+        let lock_once = |key: &str| {
+            let mut conn = pool.get().expect("conn");
+            let recipients = vec![Recipient {
+                address: valid_address.clone(),
+                amount: MicroMinotari(1_000),
+                payment_id: None,
+            }];
+            let binding =
+                unsigned_transaction_binding(Some(key.to_string()), account.id, &recipients, fee, 3600, 100, false);
+            FundLocker::new()
+                .lock(
+                    &mut conn,
+                    account.id,
+                    MicroMinotari(1_000),
+                    1,
+                    fee,
+                    None,
+                    binding,
+                    3600,
+                    100,
+                )
+                .expect("lock")
+        };
+
+        let locked = lock_once("lock-1");
+        let builder = OneSidedTransaction::new(pool.clone(), Network::LocalNet, Zeroizing::new("pass".to_string()));
+
+        // Single-key recipient must fail before producing an un-signable payload.
+        let single = TariAddress::new_single_address(
+            spend_pk,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+        )
+        .expect("single");
+        let locked_single = LockFundsResult {
+            utxos: locked.utxos.clone(),
+            requires_change_output: locked.requires_change_output,
+            total_value: locked.total_value,
+            fee_without_change: locked.fee_without_change,
+            fee_with_change: locked.fee_with_change,
+            reservation_id: locked.reservation_id.clone(),
+            created_reservation: false,
+            send_all_skipped: None,
+        };
+        builder
+            .create_unsigned_transaction(
+                &account,
+                locked_single,
+                vec![Recipient {
+                    address: single,
+                    amount: MicroMinotari(1_000),
+                    payment_id: None,
+                }],
+                fee,
+            )
+            .expect_err("single-key recipient must be rejected");
+
+        // Zero-amount recipient must fail rather than building a consensus-invalid 0-value output.
+        let locked_zero = LockFundsResult {
+            utxos: locked.utxos.clone(),
+            requires_change_output: locked.requires_change_output,
+            total_value: locked.total_value,
+            fee_without_change: locked.fee_without_change,
+            fee_with_change: locked.fee_with_change,
+            reservation_id: locked.reservation_id.clone(),
+            created_reservation: false,
+            send_all_skipped: None,
+        };
+        builder
+            .create_unsigned_transaction(
+                &account,
+                locked_zero,
+                vec![Recipient {
+                    address: valid_address.clone(),
+                    amount: MicroMinotari::zero(),
+                    payment_id: None,
+                }],
+                fee,
+            )
+            .expect_err("zero recipient amount must be rejected");
+
+        // Locked inputs insufficient to cover recipients + fee + required change must be rejected.
+        builder
+            .create_unsigned_transaction(
+                &account,
+                locked,
+                vec![Recipient {
+                    address: valid_address,
+                    amount: MicroMinotari(10_000),
+                    payment_id: None,
+                }],
+                fee,
+            )
+            .expect_err("insufficient locked UTXOs must be rejected");
     }
 
     /// Sizing with the stand-in sender address measures the same memo size as
@@ -542,7 +777,39 @@ mod tests {
             )
             .expect("lock");
         let one_sided = OneSidedTransaction::new(pool.clone(), Network::LocalNet, Zeroizing::new("pass".to_string()));
-        let Ok(prepared) = one_sided.create_unsigned_transaction(&account, locked, recipients, fee) else {
+        let sender_address = account
+            .get_address(one_sided.network, &one_sided.password)
+            .expect("address");
+        let key_manager = account.get_key_manager(&one_sided.password).expect("key manager");
+        let consensus_constants = ConsensusConstantsBuilder::new(one_sided.network).build();
+        let mut tx_builder =
+            TransactionBuilder::new(consensus_constants, key_manager.clone(), one_sided.network).expect("builder");
+        tx_builder.with_fee_per_gram(fee);
+        tx_builder.with_change_required();
+        for utxo in &locked.utxos {
+            tx_builder.with_input(utxo.clone()).expect("input");
+        }
+        let Ok(output_memo) = recipients.first().expect("recipient").output_memo(&sender_address) else {
+            return false;
+        };
+        let Ok(main_payment_id) = recipients.first().expect("recipient").payment_memo() else {
+            return false;
+        };
+        let payment_recipients = vec![PaymentRecipient {
+            amount: recipients.first().expect("recipient").amount,
+            output_features: OutputFeatures::default(),
+            address: recipients.first().expect("recipient").address.clone(),
+            payment_id: output_memo,
+        }];
+        let Ok(prepared) = prepare_one_sided_transaction_for_signing(
+            &key_manager,
+            TxId::new_random(),
+            tx_builder,
+            &payment_recipients,
+            main_payment_id,
+            sender_address,
+        )
+        .map_err(map_change_required_error) else {
             return false;
         };
         let summary = PayloadSummary::from_one_sided(prepared);
