@@ -606,7 +606,10 @@ impl InputSelector {
         if is_burn {
             return Ok(RequiredInputIssue::Burn);
         }
-        if status == OutputStatus::Locked.to_string() {
+        if status == OutputStatus::Locked.to_string()
+            || (status == OutputStatus::Spent.to_string()
+                && crate::db::is_reorged_input_locked_by_live_send(conn, output_id)?)
+        {
             return Ok(RequiredInputIssue::Locked);
         }
         if status != OutputStatus::Unspent.to_string() {
@@ -1503,6 +1506,44 @@ mod tests {
             ),
             Err(UtxoSelectionError::RequiredInputNotSpendable { .. })
         ));
+    }
+
+    #[test]
+    fn a_reorg_unspent_input_held_by_a_live_send_reports_locked_when_required() {
+        use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+
+        let (pool, account_id, _dir) = account_with_outputs(&[10_000_000, 50_000_000]);
+        let held = output_id(&pool, 0);
+        {
+            let conn = pool.get().expect("conn");
+            let binding = IdempotencyBinding::new(
+                Some("rebroadcast-send".to_string()),
+                IdempotencyOperation::SendTransaction,
+                RequestFingerprint::new(IdempotencyOperation::SendTransaction),
+            );
+            let req_id = crate::db::create_pending_transaction(
+                &conn,
+                "rebroadcast-send",
+                &binding,
+                account_id,
+                true,
+                MicroMinotari(10_000_000),
+                MicroMinotari(0),
+                MicroMinotari(0),
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .expect("pending");
+            conn.execute(
+                "UPDATE outputs SET status = 'SPENT', locked_by_request_id = :req, locked_at = :now WHERE id = :id",
+                named_params! { ":req": req_id, ":now": Utc::now(), ":id": held },
+            )
+            .expect("reorg-unspent state");
+        }
+
+        assert_eq!(
+            required_issue(select_with(&pool, account_id, 1_000_000, &[held]), held),
+            RequiredInputIssue::Locked
+        );
     }
 
     /// A send-all spends a required dust output it would otherwise skip.

@@ -219,18 +219,8 @@ pub fn abandon_send(
     // Before the release, which soft-deletes an `UNCONFIRMED` change: the change
     // is kept, `REJECTED`, so the scan can still recognise the send by it.
     db::mark_change_output_rejected(&db_tx, &send.pending_tx_id)?;
+    // Also releases inputs a reorg un-spent (marked `SPENT` without an active input).
     db::unlock_outputs_for_request(&db_tx, &send.pending_tx_id)?;
-    // An input a reorg un-spent (its spend record removed) is still marked
-    // `SPENT`; it is not spent on chain, so it is handed back too.
-    db_tx.execute(
-        r#"
-        UPDATE outputs
-        SET status = 'UNSPENT', locked_by_request_id = NULL, locked_at = NULL
-        WHERE locked_by_request_id = :req AND status = 'SPENT' AND deleted_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.output_id = outputs.id AND i.deleted_at IS NULL)
-        "#,
-        rusqlite::named_params! { ":req": send.pending_tx_id },
-    )?;
     let displayed_transaction = db::mark_displayed_transaction_rejected(&db_tx, tx_id)?;
 
     let mut event = WalletEvent {

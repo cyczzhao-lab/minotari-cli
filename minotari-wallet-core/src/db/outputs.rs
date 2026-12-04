@@ -608,8 +608,9 @@ pub fn is_lock_holder_live(conn: &Connection, request_id: &str) -> WalletDbResul
 }
 
 /// Drops the lock on output `output_id` if the request holding it can no
-/// longer land (see [`is_lock_holder_live`]); a `LOCKED` output becomes
-/// `UNSPENT`. A live lock is left alone.
+/// longer land (see [`is_lock_holder_live`]); a `LOCKED` output (or an input a
+/// reorg un-spent that stayed `SPENT` for that request) becomes `UNSPENT`. A
+/// live lock is left alone.
 ///
 /// Returns whether a lock was dropped.
 pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool> {
@@ -618,7 +619,18 @@ pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool
         &format!(
             r#"
             UPDATE outputs
-            SET status = CASE WHEN status = :locked THEN :unspent ELSE status END,
+            SET status = CASE
+                    WHEN status = :locked
+                         OR (
+                             status = :spent
+                             AND deleted_at IS NULL
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM inputs i WHERE i.output_id = outputs.id AND i.deleted_at IS NULL
+                             )
+                         )
+                    THEN :unspent
+                    ELSE status
+                END,
                 locked_by_request_id = NULL,
                 locked_at = NULL
             WHERE id = :id AND locked_by_request_id IS NOT NULL AND NOT {live}
@@ -627,6 +639,7 @@ pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool
         named_params! {
             ":id": output_id,
             ":locked": OutputStatus::Locked.to_string(),
+            ":spent": OutputStatus::Spent.to_string(),
             ":unspent": OutputStatus::Unspent.to_string(),
         },
     )?;
@@ -638,6 +651,33 @@ pub fn clear_dead_lock(conn: &Connection, output_id: i64) -> WalletDbResult<bool
         );
     }
     Ok(cleared > 0)
+}
+
+/// Whether `output_id` is an input whose spend record a reorg removed, kept
+/// `SPENT` only because a live request still holds it.
+pub fn is_reorged_input_locked_by_live_send(conn: &Connection, output_id: i64) -> WalletDbResult<bool> {
+    let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
+    let held: bool = conn.query_row(
+        &format!(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM outputs
+                WHERE id = :id
+                  AND deleted_at IS NULL
+                  AND status = :spent
+                  AND locked_by_request_id IS NOT NULL
+                  AND {live}
+                  AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.output_id = outputs.id AND i.deleted_at IS NULL)
+            )
+            "#
+        ),
+        named_params! {
+            ":id": output_id,
+            ":spent": OutputStatus::Spent.to_string(),
+        },
+        |row| row.get(0),
+    )?;
+    Ok(held)
 }
 
 /// Soft-deletes the `UNCONFIRMED` change output of a send that will not be
@@ -1882,17 +1922,33 @@ pub fn unlock_outputs_for_request(conn: &Connection, locked_by_request_id: &str)
 
     let unspent_status = OutputStatus::Unspent.to_string();
     let locked_status = OutputStatus::Locked.to_string();
+    let spent_status = OutputStatus::Spent.to_string();
 
+    // An input a reorg un-spent (its spend record was soft-deleted, while
+    // `unsettle_spent_outputs_without_input` left it `SPENT` for this send) is
+    // not spent on chain either, so release it back to `UNSPENT` alongside
+    // ordinary `LOCKED` inputs.
     conn.execute(
         r#"
         UPDATE outputs
         SET status = :unspent, locked_at = NULL, locked_by_request_id = NULL
-        WHERE locked_by_request_id = :req_id AND status = :locked
+        WHERE locked_by_request_id = :req_id
+          AND deleted_at IS NULL
+          AND (
+              status = :locked
+              OR (
+                  status = :spent
+                  AND NOT EXISTS (
+                      SELECT 1 FROM inputs i WHERE i.output_id = outputs.id AND i.deleted_at IS NULL
+                  )
+              )
+          )
         "#,
         named_params! {
             ":unspent": unspent_status,
             ":req_id": locked_by_request_id,
-            ":locked": locked_status
+            ":locked": locked_status,
+            ":spent": spent_status,
         },
     )?;
 
@@ -1954,16 +2010,17 @@ struct OutputTotalsRow {
 
 /// Disjoint UTXO total breakdown for an account, in MicroMinotari.
 ///
-/// Every non-spent, non-burn, non-deleted, non-rejected output is counted in
-/// exactly one of `locked`, `unconfirmed`, `immature` or `available`.
-/// Precedence (matching the SQL CASE order):
-/// 1. `status = LOCKED`                                              → `locked`
-/// 2. else `status = UNCONFIRMED` (a send's change, not yet mined)   → `unconfirmed`
-/// 3. else `confirmed_height IS NULL`                                → `unconfirmed`
-/// 4. else `maturity > tip_height` (or wrapped negative)             → `immature`
-/// 5. else                                                           → `available`
+/// Every non-burn, non-deleted, non-rejected output that has no active spend on
+/// chain is counted in exactly one of `locked`, `unconfirmed`, `immature` or
+/// `available`. Precedence (matching the SQL CASE order):
+/// 1. `status = LOCKED`, or a reorg-unspent `SPENT` input held by a live send → `locked`
+/// 2. else `status = UNCONFIRMED` (a send's change, not yet mined)            → `unconfirmed`
+/// 3. else `status = SPENT_UNCONFIRMED` or `confirmed_height IS NULL`         → `unconfirmed`
+/// 4. else `maturity > tip_height` (or wrapped negative)                      → `immature`
+/// 5. else                                                                    → `available`
 ///
-/// `REJECTED` change outputs are never counted.
+/// Outputs with an active `inputs` row (already debited in `balance_changes`)
+/// and `REJECTED` change outputs are never counted.
 ///
 /// `unavailable = locked + unconfirmed + immature` (the funds the user has but
 /// cannot spend right now), except that an `UNCONFIRMED` change output is left
@@ -1988,23 +2045,26 @@ pub fn get_output_totals_for_account(
 ) -> WalletDbResult<OutputTotals> {
     let locked_status = OutputStatus::Locked.to_string();
     let unspent_status = OutputStatus::Unspent.to_string();
+    let spent_status = OutputStatus::Spent.to_string();
+    let spent_unconfirmed_status = OutputStatus::SpentUnconfirmed.to_string();
+    let live = lock_holder_is_live_sql("outputs.locked_by_request_id");
     // See `fetch_unspent_outputs` for the rationale behind clamping.
     #[allow(clippy::cast_possible_wrap)]
     let tip_height_i64 = tip_height.min(i64::MAX as u64) as i64;
 
-    // Each non-spent, non-burn, non-deleted output falls into exactly one
-    // bucket via the precedence baked into the nested CASE expressions.
-    let mut stmt = conn.prepare_cached(
+    // Each non-burn, non-deleted output without an active spend falls into
+    // exactly one bucket via the precedence baked into the nested CASE expressions.
+    let mut stmt = conn.prepare_cached(&format!(
         r#"
         SELECT
             COALESCE(SUM(CASE
-                WHEN status = :locked THEN value
+                WHEN status IN (:locked, :spent) THEN value
                 ELSE 0
             END), 0) as locked_val,
             COALESCE(SUM(CASE
-                WHEN status = :locked THEN 0
+                WHEN status IN (:locked, :spent) THEN 0
                 WHEN status = :unconfirmed_change THEN 0
-                WHEN confirmed_height IS NULL THEN value
+                WHEN status = :spent_unconfirmed OR confirmed_height IS NULL THEN value
                 ELSE 0
             END), 0) as unconfirmed_val,
             COALESCE(SUM(CASE
@@ -2012,9 +2072,9 @@ pub fn get_output_totals_for_account(
                 ELSE 0
             END), 0) as pending_change_val,
             COALESCE(SUM(CASE
-                WHEN status = :locked THEN 0
+                WHEN status IN (:locked, :spent) THEN 0
                 WHEN status = :unconfirmed_change THEN 0
-                WHEN confirmed_height IS NULL THEN 0
+                WHEN status = :spent_unconfirmed OR confirmed_height IS NULL THEN 0
                 WHEN maturity < 0 OR maturity > :tip_height THEN value
                 ELSE 0
             END), 0) as immature_val,
@@ -2027,13 +2087,25 @@ pub fn get_output_totals_for_account(
                 ELSE 0
             END), 0) as available_val
         FROM outputs
-        WHERE account_id = :account_id AND deleted_at IS NULL AND is_burn = 0 AND status != :rejected
-        "#,
-    )?;
+        WHERE account_id = :account_id
+          AND deleted_at IS NULL
+          AND is_burn = 0
+          AND status != :rejected
+          AND (
+              status NOT IN (:spent, :spent_unconfirmed)
+              OR (
+                  (status = :spent_unconfirmed OR (locked_by_request_id IS NOT NULL AND {live}))
+                  AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.output_id = outputs.id AND i.deleted_at IS NULL)
+              )
+          )
+        "#
+    ))?;
 
     let rows = stmt.query(named_params! {
         ":locked": locked_status,
         ":unspent": unspent_status,
+        ":spent": spent_status,
+        ":spent_unconfirmed": spent_unconfirmed_status,
         ":unconfirmed_change": OutputStatus::Unconfirmed.to_string(),
         ":rejected": OutputStatus::Rejected.to_string(),
         ":account_id": account_id,
@@ -2650,5 +2722,388 @@ mod tests {
             .expect("row");
         assert_eq!(status, "UNSPENT");
         assert_eq!(lock, None);
+    }
+
+    fn test_wallet_output(value: u64, byte: u8) -> WalletOutput {
+        use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey};
+        use tari_script::{ExecutionStack, TariScript};
+        use tari_transaction_components::key_manager::TariKeyId;
+        use tari_transaction_components::transaction_components::{
+            EncryptedData, MemoField, OutputFeatures, TransactionOutputVersion, covenants::Covenant,
+        };
+
+        WalletOutput::new_from_parts(
+            TransactionOutputVersion::default(),
+            MicroMinotari::from(value),
+            TariKeyId::default(),
+            OutputFeatures::default(),
+            TariScript::default(),
+            ExecutionStack::default(),
+            TariKeyId::default(),
+            CompressedPublicKey::default(),
+            ComAndPubSignature::default(),
+            0,
+            Covenant::default(),
+            EncryptedData::default(),
+            MicroMinotari::from(0),
+            None,
+            MemoField::new_empty(),
+            FixedHash::from([byte; 32]),
+            Default::default(),
+        )
+    }
+
+    fn setup_scan_account(db_name: &str) -> (tempfile::TempDir, crate::db::SqlitePool, i64, PrivateKey) {
+        use tari_transaction_components::key_manager::{KeyManager, TransactionKeyManagerInterface};
+
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join(db_name)).expect("init db");
+        let conn = pool.get().expect("conn");
+        let seeds = CipherSeed::random();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(seeds).unwrap());
+        create_account(&conn, "default", &wallet, "password").unwrap();
+        let account = get_account_by_name(&conn, "default").unwrap().unwrap();
+        let view_key = KeyManager::new(wallet).unwrap().get_private_view_key();
+        (temp, pool, account.id, view_key)
+    }
+
+    fn scan_blocks(
+        conn: &mut Connection,
+        account_id: i64,
+        view_key: &PrivateKey,
+        has_pending_outbound: bool,
+        blocks: &[minotari_scanning::BlockScanResult],
+    ) {
+        let mut proc = crate::scan::block_processor::BlockProcessor::new(vec![(account_id, view_key.clone())], 3);
+        proc.set_has_pending_outbound(has_pending_outbound);
+        let tx = conn.transaction().unwrap();
+        for b in blocks {
+            proc.process_block(&tx, b, account_id).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn a_reorged_send_keeps_its_inputs_locked_in_balance_and_releases_unspent_ones_on_rejection() {
+        use crate::db::{
+            CompletedTransactionStatus, create_completed_transaction, create_pending_transaction, get_balance,
+            get_completed_transaction_by_id, insert_scanned_tip_block, mark_completed_transaction_as_broadcasted,
+        };
+        use crate::scan::reorg::rollback_from_height;
+        use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+        use minotari_scanning::BlockScanResult;
+        use tari_common_types::types::ComAndPubSignature;
+        use tari_script::ExecutionStack;
+        use tari_transaction_components::transaction_components::{Transaction, TransactionInput};
+
+        let (_temp, pool, account_id, view_key) = setup_scan_account("reorg_send_release.db");
+        let mut conn = pool.get().expect("conn");
+
+        let u1 = test_wallet_output(10_000, 1);
+        let u2 = test_wallet_output(15_000, 2);
+        let change = test_wallet_output(14_000, 3);
+
+        let mut blocks = vec![BlockScanResult {
+            height: 10,
+            block_hash: FixedHash::from([10u8; 32]),
+            wallet_outputs: vec![(u1.output_hash(), u1.clone(), 0), (u2.output_hash(), u2.clone(), 0)],
+            inputs: Vec::new(),
+            mined_timestamp: 1_700_000_000,
+        }];
+        for h in 11u8..=15 {
+            blocks.push(BlockScanResult {
+                height: u64::from(h),
+                block_hash: FixedHash::from([h; 32]),
+                wallet_outputs: Vec::new(),
+                inputs: Vec::new(),
+                mined_timestamp: 1_700_000_000_u64.saturating_add(u64::from(h)),
+            });
+        }
+        scan_blocks(&mut conn, account_id, &view_key, false, &blocks);
+        assert_eq!(get_balance(&conn, account_id).unwrap().available, MicroMinotari(25_000));
+
+        let (u1_id, _, _) = get_output_info_by_hash_for_account(&conn, account_id, &u1.output_hash())
+            .unwrap()
+            .unwrap();
+        let (u2_id, _, _) = get_output_info_by_hash_for_account(&conn, account_id, &u2.output_hash())
+            .unwrap()
+            .unwrap();
+        let binding = IdempotencyBinding::new(
+            Some("send-s".to_string()),
+            IdempotencyOperation::SendTransaction,
+            RequestFingerprint::new(IdempotencyOperation::SendTransaction),
+        );
+        let req_id = create_pending_transaction(
+            &conn,
+            "send-s",
+            &binding,
+            account_id,
+            true,
+            MicroMinotari(25_000),
+            MicroMinotari(0),
+            MicroMinotari(1_000),
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .unwrap();
+        lock_output(&conn, u1_id, &req_id, Utc::now()).unwrap();
+        lock_output(&conn, u2_id, &req_id, Utc::now()).unwrap();
+        let signed_tx = Transaction::new(
+            vec![
+                TransactionInput::new_with_output_hash(
+                    u1.output_hash(),
+                    ExecutionStack::default(),
+                    ComAndPubSignature::default(),
+                ),
+                TransactionInput::new_with_output_hash(
+                    u2.output_hash(),
+                    ExecutionStack::default(),
+                    ComAndPubSignature::default(),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            PrivateKey::default(),
+            PrivateKey::default(),
+        );
+        let send_tx_id = TxId::from(77u64);
+        create_completed_transaction(
+            &conn,
+            account_id,
+            &req_id,
+            &[],
+            &serde_json::to_vec(&signed_tx).unwrap(),
+            None,
+            send_tx_id,
+        )
+        .unwrap();
+        mark_completed_transaction_as_broadcasted(&conn, send_tx_id, 0).unwrap();
+        insert_unconfirmed_change_output(&conn, account_id, &view_key, &req_id, &change).unwrap();
+
+        scan_blocks(
+            &mut conn,
+            account_id,
+            &view_key,
+            true,
+            &[
+                BlockScanResult {
+                    height: 50,
+                    block_hash: FixedHash::from([50u8; 32]),
+                    wallet_outputs: vec![(change.output_hash(), change.clone(), 0)],
+                    inputs: vec![u1.output_hash(), u2.output_hash()],
+                    mined_timestamp: 1_700_000_500,
+                },
+                BlockScanResult {
+                    height: 51,
+                    block_hash: FixedHash::from([51u8; 32]),
+                    wallet_outputs: Vec::new(),
+                    inputs: Vec::new(),
+                    mined_timestamp: 1_700_000_501,
+                },
+            ],
+        );
+        {
+            let tx = conn.transaction().unwrap();
+            rollback_from_height(&tx, account_id, 50, None).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let post_reorg_balance = get_balance(&conn, account_id).unwrap();
+        assert_eq!(post_reorg_balance.total, MicroMinotari(25_000));
+        assert_eq!(post_reorg_balance.locked, MicroMinotari(25_000));
+        assert_eq!(post_reorg_balance.available, MicroMinotari(0));
+        assert!(fetch_unspent_outputs(&conn, account_id, 15, 15).unwrap().is_empty());
+
+        insert_scanned_tip_block(&conn, account_id, 49, &[49u8; 32]).unwrap();
+        scan_blocks(
+            &mut conn,
+            account_id,
+            &view_key,
+            true,
+            &[
+                BlockScanResult {
+                    height: 50,
+                    block_hash: FixedHash::from([0xF0; 32]),
+                    wallet_outputs: Vec::new(),
+                    inputs: vec![u1.output_hash()],
+                    mined_timestamp: 1_700_000_600,
+                },
+                BlockScanResult {
+                    height: 51,
+                    block_hash: FixedHash::from([0xF1; 32]),
+                    wallet_outputs: Vec::new(),
+                    inputs: Vec::new(),
+                    mined_timestamp: 1_700_000_601,
+                },
+            ],
+        );
+
+        assert_eq!(
+            get_completed_transaction_by_id(&conn, send_tx_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            CompletedTransactionStatus::Rejected
+        );
+        assert_eq!(output_lock_state(&conn, u1_id), ("SPENT".to_string(), Some(req_id)));
+        assert_eq!(output_lock_state(&conn, u2_id), ("UNSPENT".to_string(), None));
+        let selectable = fetch_unspent_outputs(&conn, account_id, 51, 51).unwrap();
+        assert_eq!(selectable.iter().map(|o| o.id).collect::<Vec<_>>(), vec![u2_id]);
+        let final_balance = get_balance(&conn, account_id).unwrap();
+        assert_eq!(final_balance.total, MicroMinotari(15_000));
+        assert_eq!(final_balance.available, MicroMinotari(15_000));
+        assert_eq!(final_balance.locked, MicroMinotari(0));
+    }
+
+    #[test]
+    fn reorg_unsettled_and_unconfirmed_spent_outputs_preserve_available_balance_invariant() {
+        use crate::db::get_balance;
+        use crate::scan::{block_processor::BlockProcessor, reorg::rollback_from_height};
+        use minotari_scanning::BlockScanResult;
+        use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey};
+        use tari_script::{ExecutionStack, TariScript};
+        use tari_transaction_components::key_manager::{KeyManager, TariKeyId, TransactionKeyManagerInterface};
+        use tari_transaction_components::transaction_components::{
+            EncryptedData, MemoField, OutputFeatures, TransactionOutputVersion, covenants::Covenant,
+        };
+
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("reorg_unsettled_totals.db")).expect("init db");
+        let mut conn = pool.get().expect("conn");
+        let seeds = CipherSeed::random();
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(seeds).unwrap());
+        create_account(&conn, "default", &wallet, "password").unwrap();
+        let account = get_account_by_name(&conn, "default").unwrap().unwrap();
+        let view_key = KeyManager::new(wallet).unwrap().get_private_view_key();
+
+        let make_output = |value: u64, byte: u8| {
+            WalletOutput::new_from_parts(
+                TransactionOutputVersion::default(),
+                MicroMinotari::from(value),
+                TariKeyId::default(),
+                OutputFeatures::default(),
+                TariScript::default(),
+                ExecutionStack::default(),
+                TariKeyId::default(),
+                CompressedPublicKey::default(),
+                ComAndPubSignature::default(),
+                0,
+                Covenant::default(),
+                EncryptedData::default(),
+                MicroMinotari::from(0),
+                None,
+                MemoField::new_empty(),
+                FixedHash::from([byte; 32]),
+                Default::default(),
+            )
+        };
+
+        // `kept` stays spendable; `confirmed_then_spent` confirms before block 50;
+        // `zero_conf_spent` is mined at 49 (still unconfirmed) and spent in block 50.
+        let kept = make_output(20_000, 1);
+        let confirmed_then_spent = make_output(10_000, 2);
+        let zero_conf_spent = make_output(5_000, 3);
+
+        let mut proc = BlockProcessor::new(vec![(account.id, view_key)], 3);
+        {
+            let tx = conn.transaction().unwrap();
+            proc.process_block(
+                &tx,
+                &BlockScanResult {
+                    height: 10,
+                    block_hash: FixedHash::from([10u8; 32]),
+                    wallet_outputs: vec![
+                        (kept.output_hash(), kept.clone(), 0),
+                        (confirmed_then_spent.output_hash(), confirmed_then_spent.clone(), 0),
+                    ],
+                    inputs: Vec::new(),
+                    mined_timestamp: 1_700_000_010,
+                },
+                account.id,
+            )
+            .unwrap();
+            proc.process_block(
+                &tx,
+                &BlockScanResult {
+                    height: 49,
+                    block_hash: FixedHash::from([49u8; 32]),
+                    wallet_outputs: vec![(zero_conf_spent.output_hash(), zero_conf_spent.clone(), 0)],
+                    inputs: Vec::new(),
+                    mined_timestamp: 1_700_000_049,
+                },
+                account.id,
+            )
+            .unwrap();
+            proc.process_block(
+                &tx,
+                &BlockScanResult {
+                    height: 50,
+                    block_hash: FixedHash::from([50u8; 32]),
+                    wallet_outputs: Vec::new(),
+                    inputs: vec![confirmed_then_spent.output_hash(), zero_conf_spent.output_hash()],
+                    mined_timestamp: 1_700_000_050,
+                },
+                account.id,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // At block 50, `zero_conf_spent` is already spent (debited in ledger), so its missing
+        // `confirmed_height` must not inflate `unavailable` or reduce `kept`'s available 20_000.
+        let at_50 = get_balance(&conn, account.id).unwrap();
+        assert_eq!(at_50.total, MicroMinotari(20_000));
+        assert_eq!(at_50.available, MicroMinotari(20_000));
+        assert_eq!(at_50.unconfirmed, MicroMinotari(0));
+
+        // Roll back block 50: `confirmed_then_spent` (which still has `confirmed_height = Some(49)`)
+        // and `zero_conf_spent` become `SPENT_UNCONFIRMED` until base-node verification runs.
+        // Neither is selectable yet, so `available` must stay 20_000 (`kept` only), not 30_000.
+        {
+            let tx = conn.transaction().unwrap();
+            rollback_from_height(&tx, account.id, 50, None).unwrap();
+            tx.commit().unwrap();
+        }
+        let after_reorg = get_balance(&conn, account.id).unwrap();
+        assert_eq!(after_reorg.total, MicroMinotari(35_000));
+        assert_eq!(
+            after_reorg.available,
+            MicroMinotari(20_000),
+            "SPENT_UNCONFIRMED outputs awaiting reorg verification are not spendable yet"
+        );
+        assert_eq!(after_reorg.unconfirmed, MicroMinotari(15_000));
+    }
+
+    #[test]
+    fn clear_dead_lock_restores_a_reorg_unspent_input_without_unspending_a_mined_spend() {
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("clear_dead_lock_reorg.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let account_id = create_test_account(&conn);
+
+        insert_synthetic_output(&conn, account_id, 1, 5_000, 20, true, OutputStatus::Spent, 0);
+        insert_synthetic_output(&conn, account_id, 2, 7_000, 20, true, OutputStatus::Spent, 0);
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM outputs WHERE account_id = :account_id ORDER BY id")
+            .unwrap()
+            .query_map(named_params! { ":account_id": account_id }, |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let (reorg_unspent_id, mined_spent_id) = (ids[0], ids[1]);
+        crate::db::insert_input(&conn, account_id, mined_spent_id, 30, &[3u8; 32], 1_700_000_000).unwrap();
+        conn.execute(
+            "UPDATE outputs SET locked_by_request_id = 'dead-req', locked_at = :now",
+            named_params! { ":now": Utc::now() },
+        )
+        .unwrap();
+
+        assert!(clear_dead_lock(&conn, reorg_unspent_id).unwrap());
+        assert!(clear_dead_lock(&conn, mined_spent_id).unwrap());
+
+        assert_eq!(
+            output_lock_state(&conn, reorg_unspent_id),
+            ("UNSPENT".to_string(), None)
+        );
+        assert_eq!(output_lock_state(&conn, mined_spent_id), ("SPENT".to_string(), None));
     }
 }
