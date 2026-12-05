@@ -7,8 +7,8 @@
 use chrono::{DateTime, NaiveDateTime};
 use serde::{Deserialize, Deserializer, de::Error};
 
-fn parse(s: &str) -> Option<NaiveDateTime> {
-    ["%F %T%.f%:z", "%FT%T%.f%:z"]
+pub(crate) fn parse(s: &str) -> Option<NaiveDateTime> {
+    ["%F %T%.f%#z", "%FT%T%.f%#z"]
         .iter()
         .find_map(|fmt| DateTime::parse_from_str(s, fmt).ok().map(|dt| dt.naive_utc()))
         .or_else(|| {
@@ -47,6 +47,9 @@ mod tests {
             "2026-11-11 08:00:01.000",
             "2026-11-11 08:00:01+00:00",
             "2026-11-11T08:00:01.000+00:00",
+            "2026-11-11T08:00:01Z",
+            "2026-11-11 08:00:01.000Z",
+            "2026-11-11T08:00:01+0000",
             "2026-11-11 10:00:01+02:00",
         ] {
             assert_eq!(parse(s), Some(expected), "{s}");

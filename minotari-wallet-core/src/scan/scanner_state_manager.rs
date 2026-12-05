@@ -30,6 +30,11 @@ impl ScannerStateManager {
         processing_threads: usize,
         retry_config: &ScanRetryConfig,
     ) -> Result<(&mut HttpBlockchainScanner<KeyManager>, ScanConfig), ScanError> {
+        if batch_size == 0 {
+            return Err(ScanError::DbError(crate::db::WalletDbError::InvalidInput(
+                "Scan batch_size must be at least 1".to_string(),
+            )));
+        }
         // Only recreate scanner if accounts change
         if self.scanner.is_none() || self.active_account_ids != new_active_account_ids {
             let active_key_managers: Vec<KeyManager> = new_active_account_ids
@@ -73,5 +78,29 @@ impl ScannerStateManager {
             .ok_or_else(|| ScanError::Fatal(anyhow::anyhow!("Scanner was not initialized")))?;
 
         Ok((scanner, self.scan_config.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::WalletDbError;
+
+    #[tokio::test]
+    async fn zero_batch_size_is_rejected_before_querying_base_node() {
+        let mut manager = ScannerStateManager::new();
+        let res = manager
+            .get_scanner_and_config(
+                &[],
+                0,
+                None,
+                0,
+                &[],
+                "http://127.0.0.1:1",
+                1,
+                &ScanRetryConfig::default(),
+            )
+            .await;
+        assert!(matches!(res, Err(ScanError::DbError(WalletDbError::InvalidInput(_)))));
     }
 }

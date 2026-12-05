@@ -319,11 +319,13 @@ impl IdempotencyConflict {
 /// An error's text for logs above trace: an idempotency conflict or a
 /// duplicate pending transaction names its key, so only the kind is shown.
 pub fn loggable_error(error: &anyhow::Error) -> String {
-    if let Some(conflict) = error.downcast_ref::<IdempotencyConflict>() {
-        return format!("idempotency conflict: {}", conflict.kind());
-    }
-    if let Some(crate::db::WalletDbError::DuplicateEntry(_)) = error.downcast_ref::<crate::db::WalletDbError>() {
-        return "duplicate pending transaction".to_string();
+    for cause in error.chain() {
+        if let Some(conflict) = cause.downcast_ref::<IdempotencyConflict>() {
+            return format!("idempotency conflict: {}", conflict.kind());
+        }
+        if let Some(crate::db::WalletDbError::DuplicateEntry(_)) = cause.downcast_ref::<crate::db::WalletDbError>() {
+            return "duplicate pending transaction".to_string();
+        }
     }
     error.to_string()
 }
@@ -340,6 +342,32 @@ mod tests {
         };
         let logged = loggable_error(&anyhow::Error::from(conflict).context("sending"));
         assert_eq!(logged, "idempotency conflict: already completed");
+    }
+
+    #[test]
+    fn nested_error_chain_redacts_conflict_and_duplicate_entry_keys() {
+        #[derive(Debug, Error)]
+        enum OuterError {
+            #[error("wrapped conflict: {0}")]
+            Conflict(#[from] IdempotencyConflict),
+            #[error("wrapped db: {0}")]
+            Db(#[from] crate::db::WalletDbError),
+        }
+
+        let conflict = OuterError::Conflict(IdempotencyConflict::RequestMismatch {
+            key: "secret-key-99".to_string(),
+            operation: IdempotencyOperation::LockFunds,
+        });
+        let logged_conflict = loggable_error(&anyhow::Error::from(conflict));
+        assert_eq!(logged_conflict, "idempotency conflict: request mismatch");
+        assert!(!logged_conflict.contains("secret-key-99"));
+
+        let dup = OuterError::Db(crate::db::WalletDbError::DuplicateEntry(
+            "idempotency_key 'secret-key-99'".to_string(),
+        ));
+        let logged_dup = loggable_error(&anyhow::Error::from(dup));
+        assert_eq!(logged_dup, "duplicate pending transaction");
+        assert!(!logged_dup.contains("secret-key-99"));
     }
 
     fn fingerprint_of(operation: IdempotencyOperation, amount: u64, recipient: &str) -> String {

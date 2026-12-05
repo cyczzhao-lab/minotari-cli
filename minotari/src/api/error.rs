@@ -221,13 +221,21 @@ impl ApiError {
     /// it through `fallback` would report a server fault and invite the client
     /// to retry the very request that was just refused.
     pub fn from_transaction_error(err: anyhow::Error, fallback: impl FnOnce(String) -> ApiError) -> ApiError {
-        if let Some(too_low) = err.downcast_ref::<FeePerGramTooLow>() {
-            return ApiError::BadRequest(too_low.to_string());
+        for cause in err.chain() {
+            if let Some(too_low) = cause.downcast_ref::<FeePerGramTooLow>() {
+                return ApiError::BadRequest(too_low.to_string());
+            }
+            if let Some(invalid_duration) = cause.downcast_ref::<InvalidLockDuration>() {
+                return ApiError::BadRequest(invalid_duration.to_string());
+            }
+            if let Some(conflict) = cause.downcast_ref::<IdempotencyConflict>() {
+                return ApiError::Conflict(conflict.to_string());
+            }
+            if let Some(WalletDbError::DuplicateEntry(_)) = cause.downcast_ref::<WalletDbError>() {
+                return ApiError::Conflict("duplicate pending transaction".to_string());
+            }
         }
-        match err.downcast::<IdempotencyConflict>() {
-            Ok(conflict) => ApiError::Conflict(conflict.to_string()),
-            Err(err) => fallback(err.to_string()),
-        }
+        fallback(err.to_string())
     }
 }
 
@@ -367,6 +375,30 @@ mod tests {
         assert!(
             matches!(through_a_lock, ApiError::BadRequest(_)),
             "got {through_a_lock:?}"
+        );
+    }
+
+    #[test]
+    fn from_transaction_error_maps_lock_duration_duplicate_entry_and_nested_conflicts() {
+        #[derive(Debug, Error)]
+        #[error("wrapped: {0}")]
+        struct Wrapped<E: std::error::Error + Send + Sync + 'static>(#[from] E);
+
+        let bad_duration = ApiError::from_transaction_error(InvalidLockDuration(0).into(), ApiError::FailedToLockFunds);
+        assert!(matches!(bad_duration, ApiError::BadRequest(_)), "got {bad_duration:?}");
+
+        let dup_err = WalletDbError::DuplicateEntry("idempotency_key 'k1'".to_string());
+        let dup_mapped = ApiError::from_transaction_error(Wrapped(dup_err).into(), ApiError::FailedToBurnFunds);
+        assert!(matches!(dup_mapped, ApiError::Conflict(_)), "got {dup_mapped:?}");
+
+        let nested_conflict = Wrapped(IdempotencyConflict::AlreadyCompleted {
+            key: "k2".to_string(),
+            operation: crate::transactions::idempotency::IdempotencyOperation::BurnFunds,
+        });
+        let conflict_mapped = ApiError::from_transaction_error(nested_conflict.into(), ApiError::FailedToBurnFunds);
+        assert!(
+            matches!(conflict_mapped, ApiError::Conflict(_)),
+            "got {conflict_mapped:?}"
         );
     }
 }

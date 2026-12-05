@@ -88,6 +88,12 @@ impl Default for WalletConfig {
 /// confirmation is the floor; operators who want more can raise it.
 pub const MIN_CONFIRMATION_WINDOW: u64 = 1;
 
+/// Smallest block batch size requested from the base node per scan call.
+///
+/// A `batch_size` of `0` queries `limit=0` on `/sync_utxos_by_block`, causing the
+/// scanner to observe an empty block page and stop without scanning any blocks.
+pub const MIN_BATCH_SIZE: u64 = 1;
+
 impl WalletConfig {
     /// Raises `confirmation_window` to [`MIN_CONFIRMATION_WINDOW`] if it was set lower.
     ///
@@ -102,6 +108,18 @@ impl WalletConfig {
                 "confirmation_window below the minimum would allow zero-confirmation spending; raising it"
             );
             self.confirmation_window = MIN_CONFIRMATION_WINDOW;
+        }
+    }
+
+    /// Raises `batch_size` to [`MIN_BATCH_SIZE`] if it was set to zero.
+    pub fn enforce_minimum_batch_size(&mut self) {
+        if self.batch_size < MIN_BATCH_SIZE {
+            log::warn!(
+                configured = self.batch_size,
+                minimum = MIN_BATCH_SIZE;
+                "batch_size below the minimum would prevent block fetching; raising it"
+            );
+            self.batch_size = MIN_BATCH_SIZE;
         }
     }
 
@@ -132,6 +150,7 @@ impl ApplyArgs for WalletConfig {
         if let Some(batch_size) = args.batch_size {
             self.batch_size = batch_size;
         }
+        self.enforce_minimum_batch_size();
     }
 
     fn apply_account(&mut self, args: &AccountArgs) {
@@ -210,5 +229,15 @@ mod tests {
             confirmation_window: Some(0),
         });
         assert_eq!(config.confirmation_window, MIN_CONFIRMATION_WINDOW);
+    }
+
+    #[test]
+    fn a_zero_batch_size_cli_argument_is_raised_to_at_least_one() {
+        let mut config = WalletConfig::default();
+        config.apply_node(&NodeArgs {
+            base_url: None,
+            batch_size: Some(0),
+        });
+        assert!(config.batch_size >= 1, "got batch_size={}", config.batch_size);
     }
 }

@@ -193,7 +193,7 @@ pub fn get_completed_transaction_to_match(
         WHERE account_id = :account_id
           AND pending_tx_id = :pending_tx_id
           AND (status IN (:completed, :broadcast) OR (status = :rejected AND mined_height IS NULL))
-        ORDER BY created_at DESC
+        ORDER BY julianday(created_at) DESC, id DESC
         LIMIT 1
         "#,
     )?;
@@ -343,7 +343,9 @@ pub fn mark_completed_transaction_as_mined_unconfirmed(
     conn.execute(
         r#"
         UPDATE completed_transactions
-        SET status = :status, mined_height = :height, mined_block_hash = :hash, last_rejected_reason = NULL,
+        SET status = :status, mined_height = :height, mined_block_hash = :hash,
+            confirmation_height = NULL, sent_payref = NULL,
+            broadcast_attempts = 0, last_broadcast_error = NULL, last_rejected_reason = NULL,
             updated_at = :now
         WHERE id = :id
         "#,
@@ -469,8 +471,10 @@ pub fn revert_completed_transaction_to_completed(conn: &Connection, tx_id: TxId)
     conn.execute(
         r#"
         UPDATE completed_transactions
-        SET status = :status, mined_height = NULL, mined_block_hash = NULL, 
-            confirmation_height = NULL, sent_payref = NULL, broadcast_attempts = 0, updated_at = :now
+        SET status = :status, mined_height = NULL, mined_block_hash = NULL,
+            confirmation_height = NULL, sent_payref = NULL,
+            broadcast_attempts = 0, last_broadcast_error = NULL, last_rejected_reason = NULL,
+            updated_at = :now
         WHERE id = :id
         "#,
         named_params! {
@@ -502,12 +506,13 @@ pub fn reset_mined_completed_transactions_from_height(
         "DB: Resetting mined transactions from height (Reorg)"
     );
 
+    let Ok(height) = i64::try_from(reorg_height) else {
+        return Ok(0);
+    };
     let status_completed = CompletedTransactionStatus::Completed.to_string();
     let status_unconfirmed = CompletedTransactionStatus::MinedUnconfirmed.to_string();
     let status_confirmed = CompletedTransactionStatus::MinedConfirmed.to_string();
     let status_rejected = CompletedTransactionStatus::Rejected.to_string();
-    #[allow(clippy::cast_possible_wrap)]
-    let height = reorg_height as i64;
     let now = Utc::now();
 
     let rows_affected = conn.execute(
@@ -515,7 +520,7 @@ pub fn reset_mined_completed_transactions_from_height(
         UPDATE completed_transactions
         SET status = :status_completed, mined_height = NULL, mined_block_hash = NULL,
             confirmation_height = NULL, sent_payref = NULL, last_rejected_reason = NULL,
-            broadcast_attempts = 0, updated_at = :now
+            last_broadcast_error = NULL, broadcast_attempts = 0, updated_at = :now
         WHERE account_id = :account_id
           AND status IN (:status_unconfirmed, :status_confirmed, :status_rejected)
           AND mined_height >= :height
@@ -531,7 +536,7 @@ pub fn reset_mined_completed_transactions_from_height(
         },
     )?;
 
-    Ok(rows_affected as u64)
+    Ok(u64::try_from(rows_affected).unwrap_or(u64::MAX))
 }
 
 pub fn mark_completed_transaction_as_rejected(
@@ -634,8 +639,9 @@ pub fn get_scan_rejected_pending_tx_ids_from_height(
     account_id: i64,
     height: u64,
 ) -> WalletDbResult<Vec<(String, TxId)>> {
-    #[allow(clippy::cast_possible_wrap)]
-    let height = height as i64;
+    let Ok(height) = i64::try_from(height) else {
+        return Ok(Vec::new());
+    };
     let mut stmt = conn.prepare_cached(
         r#"
         SELECT pending_tx_id, id
@@ -655,6 +661,7 @@ pub fn get_scan_rejected_pending_tx_ids_from_height(
         |row| {
             let pending_tx_id: String = row.get(0)?;
             let id: i64 = row.get(1)?;
+            #[allow(clippy::cast_sign_loss)]
             Ok((pending_tx_id, TxId::from(id as u64)))
         },
     )?;
@@ -674,7 +681,7 @@ pub fn get_pending_completed_transactions(
         FROM completed_transactions
         WHERE account_id = :account_id
           AND status NOT IN ('mined_confirmed', 'rejected', 'canceled')
-        ORDER BY created_at ASC
+        ORDER BY julianday(created_at) ASC, id ASC
         "#,
     )?;
 
@@ -703,6 +710,8 @@ pub fn get_completed_transactions_by_account(
     limit: i64,
     offset: i64,
 ) -> WalletDbResult<Vec<CompletedTransaction>> {
+    let limit = limit.max(0);
+    let offset = offset.max(0);
     debug!(
         account_id = account_id,
         limit = limit,
@@ -717,7 +726,7 @@ pub fn get_completed_transactions_by_account(
                broadcast_attempts, serialized_transaction, created_at, updated_at
         FROM completed_transactions
         WHERE account_id = :account_id
-        ORDER BY created_at DESC, id DESC
+        ORDER BY julianday(created_at) DESC, id DESC
         LIMIT :limit OFFSET :offset
         "#,
     )?;
@@ -752,6 +761,10 @@ pub fn get_completed_transaction_by_payref(
     account_id: i64,
     payref: &str,
 ) -> WalletDbResult<Option<CompletedTransaction>> {
+    let payref = payref.trim();
+    if payref.is_empty() {
+        return Ok(None);
+    }
     trace!(
         account_id = account_id,
         payref = payref;
@@ -779,4 +792,160 @@ pub fn get_completed_transaction_by_payref(
         .optional()?;
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::db::{create_account, create_pending_transaction, get_account_by_name, init_db};
+    use crate::transactions::idempotency::{IdempotencyBinding, IdempotencyOperation, RequestFingerprint};
+    use tari_common_types::seeds::cipher_seed::CipherSeed;
+    use tari_transaction_components::MicroMinotari;
+    use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+
+    fn new_pending(conn: &Connection, account_id: i64, key: &str) -> String {
+        let binding = IdempotencyBinding::new(
+            Some(key.to_string()),
+            IdempotencyOperation::SendTransaction,
+            RequestFingerprint::new(IdempotencyOperation::SendTransaction).field("k", key.as_bytes()),
+        );
+        create_pending_transaction(
+            conn,
+            key,
+            &binding,
+            account_id,
+            false,
+            MicroMinotari(1_000),
+            MicroMinotari(10),
+            MicroMinotari(10),
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .expect("pending")
+    }
+
+    #[test]
+    fn mined_and_reorg_transitions_clear_stale_broadcast_rejection_and_confirmation_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = init_db(dir.path().join("completed.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        create_account(&conn, "default", &wallet, "password").expect("account");
+        let account = get_account_by_name(&conn, "default").expect("query").expect("exists");
+
+        let pending_id = new_pending(&conn, account.id, "k1");
+        let tx_id = TxId::from(42u64);
+        create_completed_transaction(&conn, account.id, &pending_id, &[0xAA; 32], b"{}", None, tx_id)
+            .expect("completed");
+        assert!(record_failed_broadcast_attempt(&conn, tx_id, 10, "Mempool full").expect("record failed"));
+
+        mark_completed_transaction_as_mined_unconfirmed(&conn, tx_id, 50, &[0x55; 32]).expect("mined");
+        let mined = get_completed_transaction_by_id(&conn, tx_id)
+            .expect("query")
+            .expect("present");
+        assert_eq!(mined.status, CompletedTransactionStatus::MinedUnconfirmed);
+        assert_eq!(mined.broadcast_attempts, 0);
+        assert_eq!(get_last_broadcast_error(&conn, tx_id).expect("last error"), None);
+
+        let sample_ref = "ab".repeat(32);
+        mark_completed_transaction_as_confirmed(&conn, tx_id, 53, sample_ref).expect("confirmed");
+        mark_completed_transaction_as_mined_unconfirmed(&conn, tx_id, 51, &[0x66; 32]).expect("re-mined");
+        let remined = get_completed_transaction_by_id(&conn, tx_id)
+            .expect("query")
+            .expect("present");
+        assert_eq!(remined.confirmation_height, None);
+        assert_eq!(remined.sent_payref, None);
+
+        conn.execute(
+            "UPDATE completed_transactions SET last_broadcast_error = 'stale err' WHERE id = ?1",
+            [tx_id.as_i64_wrapped()],
+        )
+        .expect("seed stale broadcast error");
+        let reset = reset_mined_completed_transactions_from_height(&conn, account.id, 50).expect("reset");
+        assert_eq!(reset, 1);
+        assert_eq!(get_last_broadcast_error(&conn, tx_id).expect("cleared on reset"), None);
+
+        mark_completed_transaction_as_rejected_in_block(&conn, tx_id, "spent elsewhere", 60, &[0x77; 32])
+            .expect("reject in block");
+        conn.execute(
+            "UPDATE completed_transactions SET last_broadcast_error = 'stale err 2' WHERE id = ?1",
+            [tx_id.as_i64_wrapped()],
+        )
+        .expect("seed stale broadcast error");
+        revert_completed_transaction_to_completed(&conn, tx_id).expect("revert");
+        let reverted = get_completed_transaction_by_id(&conn, tx_id)
+            .expect("query")
+            .expect("present");
+        assert_eq!(reverted.status, CompletedTransactionStatus::Completed);
+        assert_eq!(reverted.last_rejected_reason, None);
+        assert_eq!(get_last_broadcast_error(&conn, tx_id).expect("cleared on revert"), None);
+    }
+
+    #[test]
+    fn pagination_payref_timestamp_ordering_and_reorg_height_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = init_db(dir.path().join("completed_order.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        create_account(&conn, "default", &wallet, "password").expect("account");
+        let account = get_account_by_name(&conn, "default").expect("query").expect("exists");
+
+        let p1 = new_pending(&conn, account.id, "p1");
+        let p2 = new_pending(&conn, account.id, "p2");
+        let tx1 = TxId::from(1u64);
+        let tx2 = TxId::from(2u64);
+        create_completed_transaction(&conn, account.id, &p1, &[], b"{}", None, tx1).expect("tx1");
+        create_completed_transaction(&conn, account.id, &p2, &[], b"{}", None, tx2).expect("tx2");
+
+        conn.execute(
+            "UPDATE completed_transactions SET created_at = '2026-12-05T04:00:00+00:00', sent_payref = '' WHERE id = ?1",
+            [tx1.as_i64_wrapped()],
+        )
+        .expect("tx1 ts");
+        conn.execute(
+            "UPDATE completed_transactions SET created_at = '2026-12-05 09:00:00' WHERE id = ?1",
+            [tx2.as_i64_wrapped()],
+        )
+        .expect("tx2 ts");
+
+        assert!(
+            get_completed_transactions_by_account(&conn, account.id, -1, 0)
+                .expect("negative limit")
+                .is_empty()
+        );
+        let ordered = get_completed_transactions_by_account(&conn, account.id, 10, 0).expect("ordered");
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].id, tx2);
+        assert_eq!(ordered[1].id, tx1);
+
+        let pending_ordered = get_pending_completed_transactions(&conn, account.id).expect("pending ordered");
+        assert_eq!(pending_ordered[0].id, tx1);
+        assert_eq!(pending_ordered[1].id, tx2);
+
+        assert!(
+            get_completed_transaction_by_payref(&conn, account.id, "")
+                .expect("empty payref")
+                .is_none()
+        );
+        assert!(
+            get_completed_transaction_by_payref(&conn, account.id, "   ")
+                .expect("whitespace payref")
+                .is_none()
+        );
+
+        mark_completed_transaction_as_mined_unconfirmed(&conn, tx2, 100, &[0x22; 32]).expect("mined");
+        let overflow_height = (i64::MAX as u64).saturating_add(1);
+        assert_eq!(
+            reset_mined_completed_transactions_from_height(&conn, account.id, overflow_height).expect("overflow reset"),
+            0
+        );
+        assert_eq!(
+            get_completed_transaction_by_id(&conn, tx2)
+                .expect("query")
+                .expect("present")
+                .status,
+            CompletedTransactionStatus::MinedUnconfirmed
+        );
+    }
 }

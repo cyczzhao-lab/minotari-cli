@@ -120,6 +120,64 @@ impl ApiServerConfig {
     }
 }
 
+fn resolve_webhook_configs(
+    webhook_url: Option<String>,
+    webhook_secret: Option<String>,
+    send_only_event_types: Option<Vec<String>>,
+) -> (WebhookWorkerConfig, Option<WebhookTriggerConfig>) {
+    let disabled = || {
+        (
+            WebhookWorkerConfig {
+                enabled: false,
+                secret: None,
+                send_only_event_types: send_only_event_types.clone(),
+            },
+            None,
+        )
+    };
+
+    let trimmed_url = webhook_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let trimmed_secret = webhook_secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    match (trimmed_url, trimmed_secret) {
+        (Some(url), Some(secret)) => {
+            let valid_http = reqwest::Url::parse(&url)
+                .ok()
+                .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host());
+            if valid_http {
+                (
+                    WebhookWorkerConfig {
+                        enabled: true,
+                        secret: Some(Zeroizing::new(secret)),
+                        send_only_event_types: send_only_event_types.clone(),
+                    },
+                    Some(WebhookTriggerConfig {
+                        url,
+                        send_only_event_types,
+                    }),
+                )
+            } else {
+                warn!(
+                    url:% = crate::log::node_url_for_log(&url);
+                    "Ignoring invalid webhook URL (must be http:// or https://); webhooks disabled"
+                );
+                disabled()
+            }
+        },
+        (Some(_), None) => {
+            warn!(
+                "Webhook URL is configured without a non-empty webhook secret; disabling webhook queueing and delivery"
+            );
+            disabled()
+        },
+        (None, Some(_)) => {
+            warn!("Webhook secret is configured without a webhook URL; webhooks remain disabled");
+            disabled()
+        },
+        (None, None) => disabled(),
+    }
+}
+
 /// Daemon for running the wallet in continuous background mode.
 ///
 /// The daemon orchestrates multiple concurrent tasks including blockchain scanning,
@@ -174,22 +232,15 @@ impl Daemon {
         send_only_event_types: Option<Vec<String>>,
         burn_proofs_dir: PathBuf,
     ) -> Self {
-        let webhook_worker_config = WebhookWorkerConfig {
-            enabled: webhook_url.is_some() && webhook_secret.is_some(),
-            secret: webhook_secret.map(Zeroizing::new),
-            send_only_event_types: send_only_event_types.clone(),
-        };
-        let webhook_trigger_config = webhook_url.map(|url| WebhookTriggerConfig {
-            url,
-            send_only_event_types,
-        });
+        let (webhook_worker_config, webhook_trigger_config) =
+            resolve_webhook_configs(webhook_url, webhook_secret, send_only_event_types);
 
         Self {
             password,
             base_url,
             database_file,
             max_blocks,
-            batch_size,
+            batch_size: batch_size.max(1),
             scan_interval: Duration::from_secs(scan_interval_secs),
             api,
             network,
@@ -221,7 +272,7 @@ impl Daemon {
     pub async fn run(&self) -> Result<(), ScanError> {
         info!("Daemon started. Press Ctrl+C to stop.");
 
-        let (shutdown_tx, _) = broadcast::channel(1);
+        let (shutdown_tx, _) = broadcast::channel(8);
 
         let db_pool = db::init_db(self.database_file.clone())?;
 
@@ -300,16 +351,28 @@ impl Daemon {
                     shutdown_rx_api.recv().await.ok();
                 })
                 .await
-                .unwrap();
+                .map_err(|e| format!("API server failed: {e}"))
         });
 
         let shutdown_rx_scanner = shutdown_tx.subscribe();
+        let mut shutdown_rx_ctrlc = shutdown_tx.subscribe();
 
         let shutdown_tx_clone = shutdown_tx.clone();
         let ctrlc_handle = tokio::spawn(async move {
-            signal::ctrl_c().await.expect("Failed to listen for ctrl_c");
-            info!("Received shutdown signal, stopping all tasks...");
-            let _ = shutdown_tx_clone.send(());
+            tokio::select! {
+                res = signal::ctrl_c() => {
+                    match res {
+                        Ok(()) => {
+                            info!("Received shutdown signal, stopping all tasks...");
+                            shutdown_tx_clone.send(()).ok();
+                        },
+                        Err(e) => {
+                            error!(error:% = e; "Failed to listen for ctrl_c");
+                        },
+                    }
+                },
+                _ = shutdown_rx_ctrlc.recv() => {},
+            }
             Ok::<(), ()>(())
         });
 
@@ -317,13 +380,6 @@ impl Daemon {
         // #[async_trait(?Send)]
         // impl<KM> BlockchainScanner for HttpBlockchainScanner<KM>
         let scanner_res = self.scan_and_sleep_loop(shutdown_rx_scanner).await;
-
-        if let Err(e) = scanner_res {
-            if shutdown_tx.send(()).is_err() {
-                error!("Failed to send shutdown signal. All tasks may not have received it.");
-            }
-            return Err(e);
-        }
 
         if shutdown_tx.send(()).is_err() {
             error!("Failed to send shutdown signal. All tasks may not have received it.");
@@ -335,10 +391,20 @@ impl Daemon {
             burn_proof_handle,
             webhook_handle,
             ctrlc_handle
-        )
-        .map_err(|e| ScanError::Fatal(anyhow!("A task panicked during shutdown: {}", e)))?;
+        );
 
-        let (_api_res, _unlocker_res, _burn_proof_res, _webhook_res, _ctrlc_res) = join_res;
+        if let Err(scan_err) = scanner_res {
+            if let Err(join_err) = join_res {
+                error!(error:% = join_err; "A background task panicked while shutting down after a scan error");
+            }
+            return Err(scan_err);
+        }
+
+        let (api_res, _unlocker_res, _burn_proof_res, _webhook_res, _ctrlc_res) =
+            join_res.map_err(|e| ScanError::Fatal(anyhow!("A task panicked during shutdown: {}", e)))?;
+        if let Err(api_err) = api_res {
+            return Err(ScanError::Fatal(anyhow!(api_err)));
+        }
 
         info!("Daemon stopped gracefully.");
         Ok(())
@@ -517,6 +583,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn webhook_trigger_requires_both_valid_http_url_and_non_empty_secret() {
+        let make = |url: Option<&str>, secret: Option<&str>| {
+            Daemon::new(
+                Zeroizing::new("password".to_string()),
+                "http://127.0.0.1:18142".to_string(),
+                PathBuf::from("daemon.db"),
+                100,
+                10,
+                60,
+                config("127.0.0.1"),
+                Network::Esmeralda,
+                3,
+                url.map(str::to_string),
+                secret.map(str::to_string),
+                None,
+                PathBuf::from("burn_proofs"),
+            )
+        };
+
+        let missing_secret = make(Some("https://hooks.example.com/events"), None);
+        assert!(!missing_secret.webhook_config.enabled);
+        assert!(missing_secret.webhook_trigger_config.is_none());
+
+        let blank_secret = make(Some("https://hooks.example.com/events"), Some("   "));
+        assert!(!blank_secret.webhook_config.enabled);
+        assert!(blank_secret.webhook_trigger_config.is_none());
+
+        let bad_scheme = make(Some("ftp://hooks.example.com/events"), Some("valid-secret"));
+        assert!(!bad_scheme.webhook_config.enabled);
+        assert!(bad_scheme.webhook_trigger_config.is_none());
+
+        let valid = make(Some(" https://hooks.example.com/events "), Some(" valid-secret "));
+        assert!(valid.webhook_config.enabled);
+        assert_eq!(
+            valid.webhook_trigger_config.as_ref().map(|c| c.url.as_str()),
+            Some("https://hooks.example.com/events")
+        );
+        assert_eq!(
+            valid.webhook_config.secret.as_ref().map(|s| s.as_str()),
+            Some("valid-secret")
+        );
+    }
+
     /// A base node with a short chain whose blocks all carry an out-of-range mined timestamp.
     /// Counts the block downloads it serves.
     struct BadTimestampNode {
@@ -640,5 +750,52 @@ mod tests {
         })
         .await
         .expect("the scan loop retries the rejected block");
+    }
+
+    #[tokio::test]
+    async fn daemon_drains_background_tasks_and_releases_port_when_scanner_exits_fatally() {
+        use tari_common_types::seeds::cipher_seed::CipherSeed;
+        use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database_file = dir.path().join("daemon_fatal.db");
+        let pool = db::init_db(database_file.clone()).expect("init db");
+        let conn = pool.get().expect("conn");
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        db::create_account(&conn, "default", &wallet, "password").expect("account");
+        conn.execute("UPDATE accounts SET cipher_nonce = x'00'", [])
+            .expect("corrupt nonce");
+        drop(conn);
+
+        let mut api_cfg = config("127.0.0.1");
+        api_cfg.port = port;
+
+        let daemon = Daemon::new(
+            Zeroizing::new("password".to_string()),
+            "http://127.0.0.1:1".to_string(),
+            database_file,
+            100,
+            10,
+            60,
+            api_cfg,
+            Network::Esmeralda,
+            3,
+            None,
+            None,
+            None,
+            dir.path().join("burn_proofs"),
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(10), daemon.run())
+            .await
+            .expect("daemon must not hang waiting on ctrl_c");
+        assert!(matches!(result, Err(ScanError::DbError(_))), "got: {result:?}");
+
+        let rebound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+        assert!(rebound.is_ok(), "API server port should be released on fatal scan exit");
     }
 }
