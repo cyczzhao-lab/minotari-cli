@@ -443,9 +443,19 @@ fn get_balance_in_snapshot(conn: &Connection, account_id: i64) -> WalletDbResult
         .unwrap_or(0);
     let totals = get_output_totals_for_account(conn, account_id, tip_height)?;
 
-    let total_credits: MicroMinotari = (history_agg.total_credits.unwrap_or_default() as u64).into();
-    let total_debits: MicroMinotari = (history_agg.total_debits.unwrap_or_default() as u64).into();
-    let total_balance = total_credits.saturating_sub(total_debits);
+    let net_credits: MicroMinotari = u64::try_from(history_agg.net_credits.unwrap_or_default())
+        .unwrap_or_default()
+        .into();
+    let net_debits: MicroMinotari = u64::try_from(history_agg.net_debits.unwrap_or_default())
+        .unwrap_or_default()
+        .into();
+    let total_credits: MicroMinotari = u64::try_from(history_agg.total_credits.unwrap_or_default())
+        .unwrap_or_default()
+        .into();
+    let total_debits: MicroMinotari = u64::try_from(history_agg.total_debits.unwrap_or_default())
+        .unwrap_or_default()
+        .into();
+    let total_balance = net_credits.saturating_sub(net_debits);
 
     // Derive `available` from the ledger so it stays in sync with `total` even when
     // the `outputs` table and the balance-change ledger drift (e.g. during reorg

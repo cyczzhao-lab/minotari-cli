@@ -196,9 +196,22 @@ pub fn rollback_from_height(
     }
 
     // 3. Cancel pending transactions linked to reorged outputs
-    let cancelled_transaction_ids: Vec<String> = cancelled_pending_tx_ids.into_iter().collect();
-    if !cancelled_transaction_ids.is_empty() {
-        db::cancel_pending_transactions_by_ids(tx, &cancelled_transaction_ids, PendingTransactionStatus::Cancelled)?;
+    let candidate_request_ids: Vec<String> = cancelled_pending_tx_ids.into_iter().collect();
+    let mut cancelled_transaction_ids: Vec<String> = Vec::new();
+    if !candidate_request_ids.is_empty() {
+        for tx_id in &candidate_request_ids {
+            if db::update_pending_transaction_status_if(
+                tx,
+                tx_id,
+                &PendingTransactionStatus::Pending,
+                PendingTransactionStatus::Cancelled,
+            )? {
+                cancelled_transaction_ids.push(tx_id.clone());
+            }
+        }
+        // Also releases surviving locked outputs and drops unconfirmed change for
+        // requests with no in-play completed send, while leaving active sends intact.
+        db::cancel_pending_transactions_by_ids(tx, &candidate_request_ids, PendingTransactionStatus::Cancelled)?;
 
         for tx_id in &cancelled_transaction_ids {
             let event = WalletEvent {
@@ -339,4 +352,197 @@ pub fn rollback_from_height(
         reorganized_displayed_transactions,
         invalidated_burn_proof_files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::*;
+    use crate::db::{create_account, get_account_by_name, init_db};
+    use crate::transactions::{
+        fund_locker::check_replay_allowed,
+        idempotency::{IdempotencyBinding, IdempotencyConflict, IdempotencyOperation, RequestFingerprint},
+    };
+    use chrono::Utc;
+    use rusqlite::named_params;
+    use tari_common_types::{
+        seeds::cipher_seed::CipherSeed,
+        transaction::TxId,
+        types::{ComAndPubSignature, CompressedPublicKey, FixedHash},
+    };
+    use tari_script::{ExecutionStack, TariScript};
+    use tari_transaction_components::{
+        MicroMinotari,
+        key_manager::{
+            TariKeyId,
+            wallet_types::{SeedWordsWallet, WalletType},
+        },
+        transaction_components::{
+            EncryptedData, MemoField, OutputFeatures, TransactionOutputVersion, WalletOutput, covenants::Covenant,
+        },
+    };
+    use tempfile::tempdir;
+
+    fn seed_locked_output(conn: &Connection, account_id: i64, seed: u8, height: i64, request_id: &str) -> i64 {
+        let hash = FixedHash::from([seed; 32]);
+        let output = WalletOutput::new_from_parts(
+            TransactionOutputVersion::default(),
+            MicroMinotari::from(100_000),
+            TariKeyId::default(),
+            OutputFeatures::default(),
+            TariScript::default(),
+            ExecutionStack::default(),
+            TariKeyId::default(),
+            CompressedPublicKey::default(),
+            ComAndPubSignature::default(),
+            0,
+            Covenant::default(),
+            EncryptedData::default(),
+            MicroMinotari::from(0),
+            None,
+            MemoField::new_empty(),
+            hash,
+            Default::default(),
+        );
+        let json = serde_json::to_string(&output).expect("serialize output");
+        conn.execute(
+            r#"
+            INSERT INTO outputs (
+                account_id, tx_id, output_hash, mined_in_block_height, mined_in_block_hash,
+                value, mined_timestamp, wallet_output_json, status, locked_by_request_id,
+                locked_at, is_burn, maturity
+            ) VALUES (
+                :account_id, :tx_id, :hash, :height, :block_hash,
+                100000, :now, :json, 'LOCKED', :req_id, :now, 0, 0
+            )
+            "#,
+            named_params! {
+                ":account_id": account_id,
+                ":tx_id": i64::from(seed),
+                ":hash": hash.as_slice(),
+                ":height": height,
+                ":block_hash": vec![seed; 32],
+                ":now": Utc::now(),
+                ":json": json,
+                ":req_id": request_id,
+            },
+        )
+        .expect("insert locked output");
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn reorg_preserves_completed_status_and_suppresses_cancelled_event_for_in_play_sends() {
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("reorg_pending.db")).expect("init db");
+        let mut conn = pool.get().expect("conn");
+
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        create_account(&conn, "acct", &wallet, "pass").expect("create account");
+        let account_id = get_account_by_name(&conn, "acct").expect("lookup").expect("acct").id;
+
+        let make_binding = |key: &str, op: IdempotencyOperation| {
+            IdempotencyBinding::new(
+                Some(key.to_string()),
+                op,
+                RequestFingerprint::new(op).field("k", key.as_bytes()),
+            )
+        };
+
+        let pending_binding = make_binding("pending-key", IdempotencyOperation::LockFunds);
+        let pending_req = db::create_pending_transaction(
+            &conn,
+            "pending-key",
+            &pending_binding,
+            account_id,
+            false,
+            MicroMinotari(200_000),
+            MicroMinotari(100),
+            MicroMinotari(200),
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .expect("create pending reservation");
+        let surviving_pending_input = seed_locked_output(&conn, account_id, 1, 10, &pending_req);
+        seed_locked_output(&conn, account_id, 2, 50, &pending_req);
+
+        let send_binding = make_binding("send-key", IdempotencyOperation::SendTransaction);
+        let broadcast_req = db::create_pending_transaction(
+            &conn,
+            "send-key",
+            &send_binding,
+            account_id,
+            true,
+            MicroMinotari(200_000),
+            MicroMinotari(100),
+            MicroMinotari(200),
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .expect("create send reservation");
+        assert_eq!(
+            db::claim_pending_transaction_for_broadcast(&conn, &broadcast_req).expect("claim"),
+            None
+        );
+        db::create_completed_transaction(&conn, account_id, &broadcast_req, &[], b"{}", None, TxId::from(77_u64))
+            .expect("create completed tx");
+        db::mark_completed_transaction_as_broadcasted(&conn, TxId::from(77_u64), 0).expect("mark broadcast");
+        let surviving_send_input = seed_locked_output(&conn, account_id, 3, 10, &broadcast_req);
+        seed_locked_output(&conn, account_id, 4, 50, &broadcast_req);
+
+        let tx = conn.transaction().expect("tx");
+        let info = rollback_from_height(&tx, account_id, 50, None).expect("rollback");
+        tx.commit().expect("commit");
+
+        // Only the genuinely PENDING reservation was cancelled.
+        assert_eq!(info.cancelled_transaction_ids, vec![pending_req.clone()]);
+
+        let cancelled_events: Vec<String> = conn
+            .prepare(
+                "SELECT data_json FROM events WHERE account_id = :acc AND event_type = 'PendingTransactionCancelled'",
+            )
+            .expect("prepare")
+            .query_map(named_params! { ":acc": account_id }, |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("collect");
+        assert_eq!(
+            cancelled_events.len(),
+            1,
+            "expected 1 cancelled event, got {cancelled_events:?}"
+        );
+        assert!(cancelled_events[0].contains(&pending_req));
+
+        let send_record = db::find_pending_transaction_record_by_idempotency_key(&conn, "send-key", account_id)
+            .expect("query")
+            .expect("send record");
+        assert_eq!(
+            send_record.status,
+            PendingTransactionStatus::Completed,
+            "in-play send must keep COMPLETED status on pending_transactions",
+        );
+        let replay_err = check_replay_allowed(&send_record, &send_binding, "send-key").expect_err("replay rejected");
+        assert!(
+            matches!(
+                replay_err.downcast_ref::<IdempotencyConflict>(),
+                Some(IdempotencyConflict::AlreadyCompleted { .. })
+            ),
+            "expected AlreadyCompleted, got {replay_err}",
+        );
+
+        let pending_input_status: String = conn
+            .query_row(
+                "SELECT status FROM outputs WHERE id = :id",
+                named_params! { ":id": surviving_pending_input },
+                |r| r.get(0),
+            )
+            .expect("pending input");
+        let send_input_status: String = conn
+            .query_row(
+                "SELECT status FROM outputs WHERE id = :id",
+                named_params! { ":id": surviving_send_input },
+                |r| r.get(0),
+            )
+            .expect("send input");
+        assert_eq!(pending_input_status, "UNSPENT");
+        assert_eq!(send_input_status, "LOCKED");
+    }
 }

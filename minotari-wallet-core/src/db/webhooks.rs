@@ -1,6 +1,7 @@
-use crate::db::WalletDbResult;
+use crate::db::{WalletDbError, WalletDbResult};
+use crate::utils::timestamp::parse_sqlite_timestamp;
 use crate::webhooks::models::{WebhookQueueItem, WebhookStatus};
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Utc};
 use log::debug;
 use rusqlite::{Connection, named_params};
 
@@ -60,6 +61,7 @@ pub fn enqueue_webhook(
 /// 1. New items (`pending`)
 /// 2. Failed items ready for retry (`failed` AND `next_retry_at` <= now)
 pub fn fetch_due_webhooks(conn: &Connection, limit: i64) -> WalletDbResult<Vec<WebhookQueueItem>> {
+    let now = Utc::now();
     let mut stmt = conn.prepare_cached(
         r#"
         SELECT
@@ -70,38 +72,49 @@ pub fn fetch_due_webhooks(conn: &Connection, limit: i64) -> WalletDbResult<Vec<W
             target_url,
             status,
             attempt_count,
-            REPLACE(next_retry_at, ' ', 'T') as next_retry_at,
-            REPLACE(created_at, ' ', 'T') as created_at,
+            next_retry_at,
+            created_at,
             last_error
         FROM webhook_queue
         WHERE status IN ('pending', 'failed')
-          AND next_retry_at <= datetime('now')
-        ORDER BY next_retry_at ASC
+          AND julianday(next_retry_at) <= julianday(:now)
+        ORDER BY julianday(next_retry_at) ASC, id ASC
         LIMIT :limit
         "#,
     )?;
 
-    let rows = stmt.query_map(named_params! { ":limit": limit }, |row| {
-        let status_str: String = row.get(5)?;
-        let status = status_str.parse().unwrap_or(WebhookStatus::Failed); // Fallback safe
+    let rows = stmt.query_map(
+        named_params! {
+            ":now": now,
+            ":limit": limit,
+        },
+        |row| {
+            let status_str: String = row.get(5)?;
+            let status = status_str.parse().unwrap_or(WebhookStatus::Failed); // Fallback safe
+            let next_retry_str: String = row.get(7)?;
+            let created_str: String = row.get(8)?;
+            let next_retry_at =
+                parse_sqlite_timestamp(&next_retry_str).ok_or(rusqlite::Error::ExecuteReturnedResults)?;
+            let created_at = parse_sqlite_timestamp(&created_str).ok_or(rusqlite::Error::ExecuteReturnedResults)?;
 
-        Ok(WebhookQueueItem {
-            id: row.get(0)?,
-            event_id: row.get(1)?,
-            event_type: row.get(2)?,
-            payload: row.get(3)?,
-            target_url: row.get(4)?,
-            status,
-            attempt_count: row.get(6)?,
-            next_retry_at: row.get(7)?,
-            created_at: row.get(8)?,
-            last_error: row.get(9)?,
-        })
-    })?;
+            Ok(WebhookQueueItem {
+                id: row.get(0)?,
+                event_id: row.get(1)?,
+                event_type: row.get(2)?,
+                payload: row.get(3)?,
+                target_url: row.get(4)?,
+                status,
+                attempt_count: row.get(6)?,
+                next_retry_at,
+                created_at,
+                last_error: row.get(9)?,
+            })
+        },
+    )?;
 
     let mut items = Vec::new();
     for row in rows {
-        items.push(row?);
+        items.push(row.map_err(WalletDbError::from)?);
     }
 
     Ok(items)
@@ -147,11 +160,22 @@ pub fn update_webhook_status(
     Ok(())
 }
 
-/// Delete old webhooks
+/// Deletes terminal (`success`, `permanent_failure`) webhooks older than `timestamp`.
+///
+/// Active (`pending`, `failed`) webhooks are preserved so retention cleanup never
+/// drops undelivered notifications while an endpoint is recovering.
 pub fn delete_webhooks_older_than(conn: &Connection, timestamp: NaiveDateTime) -> WalletDbResult<usize> {
     let count = conn.execute(
-        "DELETE FROM webhook_queue WHERE created_at < :timestamp",
-        named_params! { ":timestamp": timestamp.to_string() },
+        r#"
+        DELETE FROM webhook_queue
+        WHERE status IN (:success, :permanent_failure)
+          AND julianday(created_at) < julianday(:timestamp)
+        "#,
+        named_params! {
+            ":success": WebhookStatus::Success.to_string(),
+            ":permanent_failure": WebhookStatus::PermanentFailure.to_string(),
+            ":timestamp": timestamp.to_string(),
+        },
     )?;
     Ok(count)
 }
@@ -256,5 +280,64 @@ mod tests {
 
         let items = fetch_due_webhooks(&conn, 10).unwrap();
         assert!(items.is_empty(), "Successful webhooks should not be fetched");
+    }
+
+    #[test]
+    fn delete_webhooks_older_than_preserves_undelivered_items_and_subsecond_retries_are_fetched() {
+        let temp_dir = tempdir().expect("temp dir");
+        let pool = init_db(temp_dir.path().join("webhook_retention.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+
+        let pending_id =
+            enqueue_webhook(&conn, None, "OutputDetected", "{}", "https://example.com/a").expect("pending");
+        let failed_id = enqueue_webhook(&conn, None, "OutputDetected", "{}", "https://example.com/b").expect("failed");
+        let success_id =
+            enqueue_webhook(&conn, None, "OutputDetected", "{}", "https://example.com/c").expect("success");
+        let permanent_id =
+            enqueue_webhook(&conn, None, "OutputDetected", "{}", "https://example.com/d").expect("permanent");
+
+        let now = Utc::now().naive_utc();
+        update_webhook_status(
+            &conn,
+            failed_id,
+            WebhookStatus::Failed,
+            2,
+            now - Duration::seconds(5),
+            Some("500"),
+        )
+        .expect("mark failed");
+        update_webhook_status(&conn, success_id, WebhookStatus::Success, 1, now, None).expect("mark success");
+        update_webhook_status(
+            &conn,
+            permanent_id,
+            WebhookStatus::PermanentFailure,
+            10,
+            now,
+            Some("400"),
+        )
+        .expect("mark permanent");
+
+        let two_days_ago = (now - Duration::days(2)).format("%Y-%m-%d %H:%M:%S").to_string();
+        conn.execute(
+            "UPDATE webhook_queue SET created_at = :ts",
+            named_params! { ":ts": two_days_ago },
+        )
+        .expect("backdate created_at");
+
+        // Store an ISO8601 'T' timestamp with subseconds on the failed webhook's retry schedule.
+        let rfc3339_past = (Utc::now() - Duration::seconds(2)).to_rfc3339();
+        conn.execute(
+            "UPDATE webhook_queue SET next_retry_at = :retry WHERE id = :id",
+            named_params! { ":retry": rfc3339_past, ":id": failed_id },
+        )
+        .expect("set rfc3339 retry");
+
+        let deleted = delete_webhooks_older_than(&conn, now - Duration::days(1)).expect("prune old webhooks");
+        assert_eq!(deleted, 2, "only terminal webhooks should be deleted");
+
+        let due = fetch_due_webhooks(&conn, 10).expect("fetch due");
+        let mut due_ids: Vec<i64> = due.into_iter().map(|i| i.id).collect();
+        due_ids.sort_unstable();
+        assert_eq!(due_ids, vec![pending_id, failed_id]);
     }
 }

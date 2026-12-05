@@ -239,6 +239,9 @@ static FUND_LOCK_MUTEX: Mutex<()> = Mutex::new(());
 enum Replay {
     /// Nothing is reserved under this key; select and lock UTXOs as normal.
     Fresh,
+    /// A `PENDING` row exists under this key, but its expiry has already passed
+    /// and must be swept inside the write transaction before deciding.
+    NeedsExpirySweep,
     /// This request is an exact retry of the one that took the reservation, so
     /// it gets that reservation back.
     Existing(Box<LockFundsResult>),
@@ -293,7 +296,12 @@ pub(crate) fn check_replay_allowed(
 /// through `conn`.
 ///
 /// A request without a key is always [`Replay::Fresh`]: nothing to replay onto.
-fn resolve_replay(conn: &Connection, binding: &IdempotencyBinding, account_id: i64) -> Result<Replay, anyhow::Error> {
+fn resolve_replay(
+    conn: &Connection,
+    binding: &IdempotencyBinding,
+    account_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Replay, anyhow::Error> {
     let Some(key) = binding.key() else {
         return Ok(Replay::Fresh);
     };
@@ -302,6 +310,9 @@ fn resolve_replay(conn: &Connection, binding: &IdempotencyBinding, account_id: i
     };
 
     check_replay_allowed(&record, binding, key)?;
+    if record.expires_at < now {
+        return Ok(Replay::NeedsExpirySweep);
+    }
 
     info!(
         target: "audit",
@@ -311,6 +322,26 @@ fn resolve_replay(conn: &Connection, binding: &IdempotencyBinding, account_id: i
     Ok(Replay::Existing(Box::new(db::locked_funds_for_pending_transaction(
         conn, &record,
     )?)))
+}
+
+/// Expires due `PENDING` reservations and releases their locked outputs inside
+/// an active write transaction, so CLI and embedded callers recover expired
+/// reservations without requiring the daemon's background unlocker task.
+fn sweep_expired_pending_transactions(tx: &Connection) -> Result<usize, anyhow::Error> {
+    let expired = db::find_expired_pending_transactions(tx)?;
+    let mut swept: usize = 0;
+    for entry in expired {
+        if db::update_pending_transaction_status_if(
+            tx,
+            &entry.id,
+            &PendingTransactionStatus::Pending,
+            PendingTransactionStatus::Expired,
+        )? {
+            db::unlock_outputs_for_request(tx, &entry.id)?;
+            swept = swept.saturating_add(1);
+        }
+    }
+    Ok(swept)
 }
 
 /// Manages temporary locking of UTXOs during transaction construction.
@@ -540,7 +571,7 @@ impl FundLocker {
         // transaction already exists we can return immediately without waiting
         // for any concurrent `lock()` call to finish.  A key that does not match
         // the stored scope fails here, before any UTXO is looked at.
-        if let Replay::Existing(response) = resolve_replay(conn, &idempotency, account_id)? {
+        if let Replay::Existing(response) = resolve_replay(conn, &idempotency, account_id, Utc::now())? {
             return Ok(*response);
         }
 
@@ -567,7 +598,7 @@ impl FundLocker {
         // that passed the fast-path check above may have created the pending
         // transaction while we were waiting for the lock; if so we return its
         // result rather than selecting UTXOs a second time.
-        if let Replay::Existing(response) = resolve_replay(conn, &idempotency, account_id)? {
+        if let Replay::Existing(response) = resolve_replay(conn, &idempotency, account_id, Utc::now())? {
             return Ok(*response);
         }
 
@@ -585,48 +616,65 @@ impl FundLocker {
         // the only thing that stops another writer from spending or reserving
         // one of these outputs in between.
         let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let swept = sweep_expired_pending_transactions(&transaction)?;
 
         // Re-check idempotency once more inside the write transaction: a
         // concurrent writer may have created the pending transaction after our
-        // check above but before we acquired the write lock.
-        if let Replay::Existing(response) = resolve_replay(&transaction, &idempotency, account_id)? {
+        // check above, or `sweep_expired_pending_transactions` may have just
+        // expired a stale `PENDING` reservation for this key.
+        let replay = match resolve_replay(&transaction, &idempotency, account_id, Utc::now()) {
+            Ok(replay) => replay,
+            Err(err) => {
+                if swept > 0 {
+                    transaction.commit()?;
+                }
+                return Err(err);
+            },
+        };
+        if let Replay::Existing(response) = replay {
+            if swept > 0 {
+                transaction.commit()?;
+            }
             return Ok(*response);
         }
 
         let input_selector = InputSelector::new(account_id, confirmation_window);
-        let (utxo_selection, send_all_skipped) = match selection {
+        let selected = match selection {
             Selection::Amount {
                 amount,
                 num_outputs,
                 estimated_output_size,
-            } => (
-                input_selector.fetch_unspent_outputs(
-                    &transaction,
-                    amount,
-                    num_outputs,
-                    fee_per_gram,
-                    estimated_output_size,
-                )?,
-                None,
-            ),
+            } => input_selector
+                .fetch_unspent_outputs(&transaction, amount, num_outputs, fee_per_gram, estimated_output_size)
+                .map(|sel| (sel, None)),
             Selection::All {
                 network,
                 recipient_output_size,
                 change_output_size,
-            } => {
-                let all = input_selector.select_all(
+            } => input_selector
+                .select_all(
                     &transaction,
                     network,
                     fee_per_gram,
                     recipient_output_size,
                     change_output_size,
-                )?;
-                all.audit_if_partial(account_id);
-                let skipped = SendAllSkipped {
-                    skipped_dust: all.skipped_dust,
-                    skipped_over_cap: all.skipped_over_cap,
-                };
-                (all.selection, Some(skipped))
+                )
+                .map(|all| {
+                    all.audit_if_partial(account_id);
+                    let skipped = SendAllSkipped {
+                        skipped_dust: all.skipped_dust,
+                        skipped_over_cap: all.skipped_over_cap,
+                    };
+                    (all.selection, Some(skipped))
+                }),
+        };
+        let (utxo_selection, send_all_skipped) = match selected {
+            Ok(pair) => pair,
+            Err(err) => {
+                if swept > 0 {
+                    transaction.commit()?;
+                }
+                return Err(err.into());
             },
         };
 
@@ -1579,5 +1627,86 @@ mod tests {
         assert_eq!(locked, 0);
 
         assert!(validate_fee_per_gram(MIN_FEE_PER_GRAM).is_ok());
+    }
+
+    #[test]
+    fn expired_pending_reservation_is_unlocked_for_subsequent_locks() {
+        let (pool, account_id, _temp) = setup_test_env(1, 1_000_000);
+        let locker = FundLocker::new();
+
+        locker
+            .lock(
+                &mut pool.get().expect("conn"),
+                account_id,
+                MicroMinotari(400_000),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                test_binding(Some("stale-lock"), 1),
+                60,
+                100,
+            )
+            .expect("initial lock succeeds");
+
+        // Simulate expiry passing without the daemon background unlocker having run.
+        let past = Utc::now() - chrono::Duration::seconds(30);
+        pool.get()
+            .expect("conn")
+            .execute(
+                "UPDATE pending_transactions SET expires_at = :past WHERE idempotency_key = 'stale-lock'",
+                named_params! { ":past": past },
+            )
+            .expect("backdate expiry");
+
+        let next = locker
+            .lock(
+                &mut pool.get().expect("conn"),
+                account_id,
+                MicroMinotari(400_000),
+                1,
+                MicroMinotari(1),
+                Some(1000),
+                test_binding(None, 2),
+                3600,
+                100,
+            )
+            .expect("expired pending lock must be released so new locks succeed");
+        assert_eq!(next.utxos.len(), 1);
+
+        let conn = pool.get().expect("conn");
+        let stale_status: String = conn
+            .query_row(
+                "SELECT status FROM pending_transactions WHERE idempotency_key = 'stale-lock'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("stale row exists");
+        assert_eq!(stale_status, "EXPIRED");
+    }
+
+    #[test]
+    fn replaying_an_unclaimed_expired_key_fails_and_releases_its_utxos() {
+        let (pool, account_id, _temp) = setup_test_env(1, 1_000_000);
+
+        lock_with(&pool, account_id, test_binding(Some("expiring-key"), 1)).expect("initial lock");
+        let past = Utc::now() - chrono::Duration::seconds(30);
+        pool.get()
+            .expect("conn")
+            .execute(
+                "UPDATE pending_transactions SET expires_at = :past WHERE idempotency_key = 'expiring-key'",
+                named_params! { ":past": past },
+            )
+            .expect("backdate expiry");
+
+        let err = lock_with(&pool, account_id, test_binding(Some("expiring-key"), 1))
+            .expect_err("replaying a past-expiry reservation must fail");
+        assert!(
+            matches!(conflict(&err), IdempotencyConflict::NoLongerActive { status, .. } if status == "EXPIRED"),
+            "expected NoLongerActive(EXPIRED), got: {err}",
+        );
+        assert!(
+            locked_values(&pool).is_empty(),
+            "expired reservation UTXOs must be released when swept",
+        );
     }
 }

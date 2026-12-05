@@ -199,9 +199,12 @@ pub fn get_all_active_balance_changes_by_account_id(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DbBalanceAggregates {
+    pub net_credits: Option<i64>,
+    pub net_debits: Option<i64>,
     pub total_credits: Option<i64>,
     pub total_debits: Option<i64>,
     pub max_height: Option<i64>,
+    #[serde(deserialize_with = "crate::db::sqlite_time::naive_opt")]
     pub max_date: Option<chrono::NaiveDateTime>,
 }
 
@@ -209,10 +212,12 @@ pub fn get_balance_aggregates_for_account(conn: &Connection, account_id: i64) ->
     let mut stmt = conn.prepare_cached(
         r#"
             SELECT
-              SUM(balance_credit) as total_credits,
-              SUM(balance_debit) as total_debits,
-              MAX(effective_height) as max_height,
-              REPLACE(MAX(effective_date), ' ', 'T') as max_date
+              SUM(balance_credit) as net_credits,
+              SUM(balance_debit) as net_debits,
+              SUM(balance_credit) FILTER (WHERE is_reversed = FALSE AND is_reversal = FALSE) as total_credits,
+              SUM(balance_debit) FILTER (WHERE is_reversed = FALSE AND is_reversal = FALSE) as total_debits,
+              MAX(effective_height) FILTER (WHERE is_reversed = FALSE AND is_reversal = FALSE) as max_height,
+              MAX(effective_date) FILTER (WHERE is_reversed = FALSE AND is_reversal = FALSE) as max_date
             FROM balance_changes
             WHERE account_id = :account_id
         "#,
@@ -350,5 +355,125 @@ mod tests {
         // Ordinary claims are still stored exactly.
         let ordinary = insert_balance_change(&conn, &credit_change(account_id, 1_234, 56)).expect("insert");
         assert_eq!(stored_claims(&conn, ordinary), (1_234, 56));
+    }
+
+    #[test]
+    fn reorg_reversals_do_not_inflate_account_balance_credits_debits_or_max_height() {
+        use crate::db::{get_balance, insert_input, soft_delete_inputs_from_height, soft_delete_outputs_from_height};
+        use tari_common_types::types::{ComAndPubSignature, CompressedPublicKey, FixedHash};
+        use tari_script::{ExecutionStack, TariScript};
+        use tari_transaction_components::{
+            key_manager::TariKeyId,
+            transaction_components::{
+                EncryptedData, MemoField, OutputFeatures, TransactionOutputVersion, WalletOutput, covenants::Covenant,
+            },
+        };
+
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("reorg_balance.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+        let account_id = create_test_account(&conn);
+
+        let seed_output = |seed: u8, height: i64, value: i64| -> i64 {
+            let hash = FixedHash::from([seed; 32]);
+            let wo = WalletOutput::new_from_parts(
+                TransactionOutputVersion::default(),
+                MicroMinotari::from(value.cast_unsigned()),
+                TariKeyId::default(),
+                OutputFeatures::default(),
+                TariScript::default(),
+                ExecutionStack::default(),
+                TariKeyId::default(),
+                CompressedPublicKey::default(),
+                ComAndPubSignature::default(),
+                0,
+                Covenant::default(),
+                EncryptedData::default(),
+                MicroMinotari::from(0),
+                None,
+                MemoField::new_empty(),
+                hash,
+                Default::default(),
+            );
+            let json = serde_json::to_string(&wo).expect("json");
+            conn.execute(
+                r#"
+                INSERT INTO outputs (
+                    account_id, tx_id, output_hash, mined_in_block_height, mined_in_block_hash,
+                    value, mined_timestamp, wallet_output_json, status, confirmed_height,
+                    confirmed_hash, is_burn, maturity
+                ) VALUES (
+                    :acc, :tx_id, :hash, :h, :bh, :val, :now, :json, 'UNSPENT', :h, :bh, 0, 0
+                )
+                "#,
+                named_params! {
+                    ":acc": account_id,
+                    ":tx_id": i64::from(seed),
+                    ":hash": hash.as_slice(),
+                    ":h": height,
+                    ":bh": vec![seed; 32],
+                    ":val": value,
+                    ":now": Utc::now(),
+                    ":json": json,
+                },
+            )
+            .expect("insert output");
+            conn.last_insert_rowid()
+        };
+
+        // Scenario A: sole output at height 500 is reorged out -> account has no active history.
+        let fork_out_id = seed_output(1, 500, 10_000);
+        let mut fork_credit = credit_change(account_id, 10_000, 0);
+        fork_credit.caused_by_output_id = Some(fork_out_id);
+        fork_credit.balance_credit = MicroMinotari(10_000);
+        fork_credit.effective_height = 500;
+        insert_balance_change(&conn, &fork_credit).expect("insert fork credit");
+
+        soft_delete_outputs_from_height(&conn, account_id, 500).expect("reorg output");
+        let after_output_reorg = get_balance(&conn, account_id).expect("balance after output reorg");
+        assert_eq!(after_output_reorg.total, MicroMinotari(0));
+        assert_eq!(after_output_reorg.total_credits, Some(MicroMinotari(0)));
+        assert_eq!(after_output_reorg.total_debits, Some(MicroMinotari(0)));
+        assert_eq!(after_output_reorg.max_height, None);
+        assert_eq!(after_output_reorg.max_date, None);
+
+        // Scenario B: canonical output at height 100 (50_000) spent at height 500, then height 500 reorgs.
+        let canon_out_id = seed_output(2, 100, 50_000);
+        let canon_date = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+            .expect("date")
+            .and_hms_opt(12, 0, 0)
+            .expect("hms");
+        let mut canon_credit = credit_change(account_id, 50_000, 0);
+        canon_credit.caused_by_output_id = Some(canon_out_id);
+        canon_credit.balance_credit = MicroMinotari(50_000);
+        canon_credit.effective_height = 100;
+        canon_credit.effective_date = canon_date;
+        let canon_bc_id = insert_balance_change(&conn, &canon_credit).expect("insert canon credit");
+        // Ensure a rusqlite-formatted DateTime<Utc> (+00:00) in effective_date also round-trips cleanly.
+        conn.execute(
+            "UPDATE balance_changes SET effective_date = '2026-06-01 12:00:00.000+00:00' WHERE id = :id",
+            named_params! { ":id": canon_bc_id },
+        )
+        .expect("write offset date");
+
+        let input_id = insert_input(&conn, account_id, canon_out_id, 500, &[9u8; 32], 1_750_000_000).expect("input");
+        let mut spend_debit = credit_change(account_id, 50_000, 0);
+        spend_debit.caused_by_input_id = Some(input_id);
+        spend_debit.balance_credit = MicroMinotari(0);
+        spend_debit.balance_debit = MicroMinotari(50_000);
+        spend_debit.effective_height = 500;
+        insert_balance_change(&conn, &spend_debit).expect("insert spend debit");
+
+        soft_delete_inputs_from_height(&conn, account_id, 500).expect("reorg spend");
+
+        let all_changes = get_all_balance_changes_by_account_id(&conn, account_id).expect("all changes deserialize");
+        assert_eq!(all_changes.len(), 5);
+
+        let after_spend_reorg = get_balance(&conn, account_id).expect("balance after spend reorg");
+        assert_eq!(after_spend_reorg.total, MicroMinotari(50_000));
+        assert_eq!(after_spend_reorg.total_credits, Some(MicroMinotari(50_000)));
+        assert_eq!(after_spend_reorg.total_debits, Some(MicroMinotari(0)));
+        assert_eq!(after_spend_reorg.max_height, Some(100));
+        assert_eq!(after_spend_reorg.max_date.as_deref(), Some("2026-06-01 12:00:00"));
     }
 }

@@ -1,9 +1,11 @@
 use hmac::{Hmac, Mac};
-use reqwest::Client;
+use reqwest::{Client, Response, StatusCode};
 use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HTTP_TIMEOUT: u64 = 20;
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_ERROR_SNIPPET_CHARS: usize = 200;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -81,19 +83,17 @@ impl WebhookSender {
                         "Endpoint responded with redirect {}; webhooks are delivered only to the configured URL",
                         status
                     ))
+                } else if status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS {
+                    let body = read_bounded_error_snippet(response).await;
+                    DeliveryResult::RetryableFailure(format_status_with_body("Transient Client Error", status, &body))
                 } else if status.is_client_error() {
-                    // 400-499: The receiver rejected us
-                    let body = response
-                        .text()
-                        .await
-                        .unwrap_or_default()
-                        .chars()
-                        .take(200)
-                        .collect::<String>();
+                    // Remaining 4xx: the receiver rejected the request permanently.
+                    let body = read_bounded_error_snippet(response).await;
                     DeliveryResult::PermanentFailure(format!("Client Error {}: {}", status, body))
                 } else {
-                    // 500-599: Server error
-                    DeliveryResult::RetryableFailure(format!("Server Error {}", status))
+                    // 5xx or unexpected status: retry with bounded diagnostic snippet.
+                    let body = read_bounded_error_snippet(response).await;
+                    DeliveryResult::RetryableFailure(format_status_with_body("Server Error", status, &body))
                 }
             },
             Err(e) => {
@@ -115,6 +115,35 @@ impl WebhookSender {
         let sig_hex = hex::encode(code_bytes);
 
         Ok(format!("t={},v1={}", timestamp, sig_hex))
+    }
+}
+
+async fn read_bounded_error_snippet(mut response: Response) -> String {
+    let mut buf = Vec::with_capacity(MAX_ERROR_BODY_BYTES.min(1024));
+    while buf.len() < MAX_ERROR_BODY_BYTES {
+        let Ok(Some(chunk)) = response.chunk().await else {
+            break;
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        let take_len = chunk.len().min(remaining);
+        if let Some(prefix) = chunk.get(..take_len) {
+            buf.extend_from_slice(prefix);
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .chars()
+        .take(MAX_ERROR_SNIPPET_CHARS)
+        .collect()
+}
+
+fn format_status_with_body(prefix: &str, status: StatusCode, body: &str) -> String {
+    if body.is_empty() {
+        format!("{prefix} {status}")
+    } else {
+        format!("{prefix} {status}: {body}")
     }
 }
 
@@ -240,5 +269,49 @@ mod tests {
 
         // Should be Permanent
         assert!(matches!(result, DeliveryResult::PermanentFailure(_)));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_and_timeout_responses_are_retried_not_permanently_dropped() {
+        for status in [408_u16, 429_u16] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("slow down"))
+                .mount(&mock_server)
+                .await;
+
+            let sender = WebhookSender::new();
+            let result = sender.send(&mock_server.uri(), "secret", "{}").await;
+            assert!(
+                matches!(result, DeliveryResult::RetryableFailure(ref msg) if msg.contains("slow down")),
+                "HTTP {status} must be RetryableFailure with diagnostic body, got: {result:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn server_and_client_error_bodies_are_bounded_and_truncated() {
+        let oversized = format!("{}{}", "x".repeat(8 * 1024), "TAIL_NEVER_INCLUDED");
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(oversized))
+            .mount(&mock_server)
+            .await;
+
+        let sender = WebhookSender::new();
+        let result = sender.send(&mock_server.uri(), "secret", "{}").await;
+        match result {
+            DeliveryResult::RetryableFailure(msg) => {
+                assert!(msg.contains("503"), "expected status in message: {msg}");
+                assert!(msg.contains("xxx"), "expected truncated body snippet in message: {msg}");
+                assert!(!msg.contains("TAIL_NEVER_INCLUDED"));
+                assert!(
+                    msg.chars().count() <= 260,
+                    "diagnostic message must stay bounded: {}",
+                    msg.len()
+                );
+            },
+            other => panic!("expected RetryableFailure, got: {other:?}"),
+        }
     }
 }

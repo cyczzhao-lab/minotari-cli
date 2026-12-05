@@ -184,6 +184,7 @@ pub struct BalanceChange {
     #[serde(deserialize_with = "crate::db::sqlite_amount::micro_minotari")]
     pub balance_debit: MicroMinotari,
     /// Timestamp when the change becomes effective
+    #[serde(deserialize_with = "crate::utils::timestamp::deserialize_naive")]
     pub effective_date: NaiveDateTime,
     /// Block height when the change becomes effective
     pub effective_height: u64,

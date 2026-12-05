@@ -65,7 +65,7 @@ pub fn insert_input(
 
     conn.execute(
         r#"
-       INSERT OR IGNORE INTO inputs (
+       INSERT INTO inputs (
             account_id,
             output_id,
             mined_in_block_height,
@@ -78,7 +78,8 @@ pub fn insert_input(
             :block_height,
             :block_hash,
             :timestamp
-       ) 
+       )
+       ON CONFLICT(output_id) WHERE deleted_at IS NULL DO NOTHING
         "#,
         named_params! {
             ":account_id": account_id,
@@ -137,18 +138,19 @@ pub fn soft_delete_inputs_from_height(conn: &Connection, account_id: i64, height
     };
 
     for row in inputs_with_output_values {
-        // Find and mark the original balance change as reversed
-        let original_balance_change_id = get_balance_change_id_by_input(conn, row.input_id)?;
-        if let Some(original_id) = original_balance_change_id {
-            mark_balance_change_as_reversed(conn, original_id)?;
-        }
+        // Only reverse an input that actually recorded an active debit; otherwise
+        // rolling back an unrecorded input would mint an unbacked credit.
+        let Some(original_id) = get_balance_change_id_by_input(conn, row.input_id)? else {
+            continue;
+        };
+        mark_balance_change_as_reversed(conn, original_id)?;
 
         let balance_change = BalanceChange {
             account_id,
             caused_by_output_id: Some(row.output_id),
             caused_by_input_id: Some(row.input_id),
             description: format!("Reversal: Input spent as input (reorg at height {})", height),
-            balance_credit: (row.output_value as u64).into(), // Reversing a debit, so credit the value back
+            balance_credit: row.output_value.cast_unsigned().into(), // Reversing a debit, so credit the value back
             balance_debit: 0.into(),
             effective_date: now.naive_utc(),
             effective_height: height,
@@ -159,7 +161,7 @@ pub fn soft_delete_inputs_from_height(conn: &Connection, account_id: i64, height
             claimed_fee: None,
             claimed_amount: None,
             is_reversal: true,
-            reversal_of_balance_change_id: original_balance_change_id,
+            reversal_of_balance_change_id: Some(original_id),
             is_reversed: false,
         };
         insert_balance_change(conn, &balance_change)?;
@@ -194,5 +196,123 @@ mod tests {
 
         let result = insert_input(&conn, 1, 1, 10, &[1u8; 32], u64::MAX);
         assert!(matches!(result, Err(WalletDbError::Decoding(_))), "{result:?}");
+    }
+
+    #[test]
+    fn reorg_input_without_recorded_debit_does_not_mint_reversal_credit_and_fk_errors_surface() {
+        use crate::db::{create_account, get_account_by_name, get_balance};
+        use tari_common_types::{
+            seeds::cipher_seed::CipherSeed,
+            types::{ComAndPubSignature, CompressedPublicKey, FixedHash},
+        };
+        use tari_script::{ExecutionStack, TariScript};
+        use tari_transaction_components::{
+            MicroMinotari,
+            key_manager::{
+                TariKeyId,
+                wallet_types::{SeedWordsWallet, WalletType},
+            },
+            transaction_components::{
+                EncryptedData, MemoField, OutputFeatures, TransactionOutputVersion, WalletOutput, covenants::Covenant,
+            },
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("inputs_fk.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+
+        // Foreign-key violations must surface as SQLite constraint errors rather than QueryReturnedNoRows.
+        let missing_fk = insert_input(&conn, 999, 999, 10, &[1u8; 32], 1_700_000_000);
+        assert!(
+            matches!(
+                missing_fk,
+                Err(WalletDbError::Rusqlite(rusqlite::Error::SqliteFailure(err, _)))
+                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+            ),
+            "expected SQLITE_CONSTRAINT_FOREIGNKEY, got {missing_fk:?}",
+        );
+
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        create_account(&conn, "acct", &wallet, "pass").expect("create account");
+        let account_id = get_account_by_name(&conn, "acct").expect("lookup").expect("acct").id;
+
+        let hash = FixedHash::from([7_u8; 32]);
+        let wo = WalletOutput::new_from_parts(
+            TransactionOutputVersion::default(),
+            MicroMinotari(25_000),
+            TariKeyId::default(),
+            OutputFeatures::default(),
+            TariScript::default(),
+            ExecutionStack::default(),
+            TariKeyId::default(),
+            CompressedPublicKey::default(),
+            ComAndPubSignature::default(),
+            0,
+            Covenant::default(),
+            EncryptedData::default(),
+            MicroMinotari(0),
+            None,
+            MemoField::new_empty(),
+            hash,
+            Default::default(),
+        );
+        conn.execute(
+            r#"
+            INSERT INTO outputs (
+                account_id, tx_id, output_hash, mined_in_block_height, mined_in_block_hash,
+                value, mined_timestamp, wallet_output_json, status, confirmed_height,
+                confirmed_hash, is_burn, maturity
+            ) VALUES (
+                :acc, 1, :hash, 10, :bh, 25000, :now, :json, 'SPENT', 10, :bh, 0, 0
+            )
+            "#,
+            named_params! {
+                ":acc": account_id,
+                ":hash": hash.as_slice(),
+                ":bh": vec![7u8; 32],
+                ":now": Utc::now(),
+                ":json": serde_json::to_string(&wo).expect("json"),
+            },
+        )
+        .expect("insert output");
+        let output_id = conn.last_insert_rowid();
+
+        insert_balance_change(
+            &conn,
+            &BalanceChange {
+                account_id,
+                caused_by_output_id: Some(output_id),
+                caused_by_input_id: None,
+                description: "credit".to_string(),
+                balance_credit: MicroMinotari(25_000),
+                balance_debit: MicroMinotari(0),
+                effective_date: Utc::now().naive_utc(),
+                effective_height: 10,
+                claimed_recipient_address: None,
+                claimed_sender_address: None,
+                memo_parsed: None,
+                memo_hex: None,
+                claimed_fee: None,
+                claimed_amount: None,
+                is_reversal: false,
+                reversal_of_balance_change_id: None,
+                is_reversed: false,
+            },
+        )
+        .expect("insert credit");
+
+        // Input row exists at height 50 without a recorded debit balance_change.
+        let input_id = insert_input(&conn, account_id, output_id, 50, &[8u8; 32], 1_700_000_000).expect("insert input");
+        // Idempotent duplicate active insert still returns the existing input id.
+        let dup_id = insert_input(&conn, account_id, output_id, 50, &[8u8; 32], 1_700_000_000).expect("dup input");
+        assert_eq!(input_id, dup_id);
+
+        soft_delete_inputs_from_height(&conn, account_id, 50).expect("soft delete input");
+        let balance = get_balance(&conn, account_id).expect("balance");
+        assert_eq!(
+            balance.total,
+            MicroMinotari(25_000),
+            "rolling back an input without a debit must not mint an extra 25_000 reversal credit",
+        );
     }
 }

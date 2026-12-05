@@ -173,16 +173,20 @@ pub struct ExpiredTransaction {
 
 pub fn find_expired_pending_transactions(conn: &Connection) -> WalletDbResult<Vec<ExpiredTransaction>> {
     let status_pending = PendingTransactionStatus::Pending.to_string();
+    let now = Utc::now();
 
     let mut stmt = conn.prepare_cached(
         r#"
         SELECT id
         FROM pending_transactions
-        WHERE status = :status AND expires_at < CURRENT_TIMESTAMP
+        WHERE status = :status AND julianday(expires_at) < julianday(:now)
         "#,
     )?;
 
-    let rows = stmt.query(named_params! { ":status": status_pending })?;
+    let rows = stmt.query(named_params! {
+        ":status": status_pending,
+        ":now": now,
+    })?;
     let results = from_rows::<ExpiredTransaction>(rows).collect::<Result<Vec<_>, _>>()?;
 
     Ok(results)
@@ -304,6 +308,7 @@ pub struct PendingTransactionRecord {
     pub total_value: MicroMinotari,
     pub fee_without_change: MicroMinotari,
     pub fee_with_change: MicroMinotari,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Looks up the pending transaction for an idempotency key, whatever its state.
@@ -326,7 +331,8 @@ pub fn find_pending_transaction_record_by_idempotency_key(
             requires_change_output,
             total_value,
             fee_without_change,
-            fee_with_change
+            fee_with_change,
+            expires_at
         FROM pending_transactions
         WHERE idempotency_key = :key AND account_id = :acc_id
         "#,
@@ -342,6 +348,8 @@ pub fn find_pending_transaction_record_by_idempotency_key(
         total_value: i64,
         fee_without_change: i64,
         fee_with_change: i64,
+        #[serde(deserialize_with = "crate::utils::timestamp::deserialize_naive")]
+        expires_at: chrono::NaiveDateTime,
     }
 
     let rows = stmt.query(named_params! {
@@ -360,9 +368,10 @@ pub fn find_pending_transaction_record_by_idempotency_key(
                 operation: row.operation,
                 request_hash: row.request_hash,
                 requires_change_output: row.requires_change_output,
-                total_value: MicroMinotari::from(row.total_value as u64),
-                fee_without_change: MicroMinotari::from(row.fee_without_change as u64),
-                fee_with_change: MicroMinotari::from(row.fee_with_change as u64),
+                total_value: MicroMinotari::from(row.total_value.cast_unsigned()),
+                fee_without_change: MicroMinotari::from(row.fee_without_change.cast_unsigned()),
+                fee_with_change: MicroMinotari::from(row.fee_with_change.cast_unsigned()),
+                expires_at: DateTime::<Utc>::from_naive_utc_and_offset(row.expires_at, Utc),
             }))
         },
         None => Ok(None),
@@ -454,6 +463,7 @@ pub fn check_if_transaction_is_expired_by_idempotency_key(
     account_id: i64,
 ) -> WalletDbResult<bool> {
     let status_pending = PendingTransactionStatus::Pending.to_string();
+    let now = Utc::now();
 
     let mut stmt = conn.prepare_cached(
         r#"
@@ -462,7 +472,7 @@ pub fn check_if_transaction_is_expired_by_idempotency_key(
         WHERE idempotency_key = :key 
           AND account_id = :acc_id 
           AND status = :status 
-          AND expires_at < CURRENT_TIMESTAMP
+          AND julianday(expires_at) < julianday(:now)
         LIMIT 1
         "#,
     )?;
@@ -472,7 +482,8 @@ pub fn check_if_transaction_is_expired_by_idempotency_key(
             named_params! {
                 ":key": idempotency_key,
                 ":acc_id": account_id,
-                ":status": status_pending
+                ":status": status_pending,
+                ":now": now,
             },
             |row| row.get(0),
         )
@@ -498,15 +509,17 @@ pub fn cancel_pending_transactions_by_ids(
     );
 
     let status_str = status.to_string();
+    let expected_pending = PendingTransactionStatus::Pending.to_string();
 
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let query_str = format!(
-        "UPDATE pending_transactions SET status = ? WHERE id IN ({})",
+        "UPDATE pending_transactions SET status = ? WHERE status = ? AND id IN ({})",
         placeholders
     );
 
-    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(ids.len().saturating_add(1));
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(ids.len().saturating_add(2));
     params.push(&status_str);
+    params.push(&expected_pending);
     for id in ids {
         params.push(id);
     }
@@ -540,4 +553,97 @@ pub fn cancel_pending_transactions_by_ids(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{create_account, get_account_by_name, init_db};
+    use crate::transactions::idempotency::{IdempotencyOperation, RequestFingerprint};
+    use tari_common_types::seeds::cipher_seed::CipherSeed;
+    use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, WalletType};
+    use tempfile::tempdir;
+
+    #[test]
+    fn expiry_queries_handle_rfc3339_and_subsecond_offsets() {
+        let temp = tempdir().expect("temp dir");
+        let pool = init_db(temp.path().join("pending_expiry.db")).expect("init db");
+        let conn = pool.get().expect("conn");
+
+        let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).expect("wallet"));
+        create_account(&conn, "acct", &wallet, "pass").expect("create account");
+        let account_id = get_account_by_name(&conn, "acct").expect("lookup").expect("acct").id;
+
+        let make_binding = |key: &str| {
+            IdempotencyBinding::new(
+                Some(key.to_string()),
+                IdempotencyOperation::LockFunds,
+                RequestFingerprint::new(IdempotencyOperation::LockFunds).field("k", key.as_bytes()),
+            )
+        };
+
+        let future = Utc::now() + chrono::Duration::hours(1);
+        let id_rfc3339 = create_pending_transaction(
+            &conn,
+            "k-rfc3339",
+            &make_binding("k-rfc3339"),
+            account_id,
+            false,
+            MicroMinotari(1_000),
+            MicroMinotari(10),
+            MicroMinotari(20),
+            future,
+        )
+        .expect("create rfc3339 row");
+        let id_offset = create_pending_transaction(
+            &conn,
+            "k-offset",
+            &make_binding("k-offset"),
+            account_id,
+            false,
+            MicroMinotari(1_000),
+            MicroMinotari(10),
+            MicroMinotari(20),
+            future,
+        )
+        .expect("create offset row");
+
+        // Same-day RFC3339 ('T' > ' ' in ASCII) and a +04:00 offset representing 1 hour ago in UTC
+        // (whose local wall-clock digits are 3 hours ahead of UTC).
+        let past_utc = Utc::now() - chrono::Duration::seconds(1);
+        let rfc3339_past = past_utc.to_rfc3339();
+        let fixed_offset = chrono::FixedOffset::east_opt(4 * 3600).expect("valid offset");
+        let offset_past = (Utc::now() - chrono::Duration::hours(1))
+            .with_timezone(&fixed_offset)
+            .format("%Y-%m-%d %H:%M:%S%:z")
+            .to_string();
+
+        conn.execute(
+            "UPDATE pending_transactions SET expires_at = :ts WHERE id = :id",
+            named_params! { ":ts": rfc3339_past, ":id": id_rfc3339 },
+        )
+        .expect("set rfc3339 timestamp");
+        conn.execute(
+            "UPDATE pending_transactions SET expires_at = :ts WHERE id = :id",
+            named_params! { ":ts": offset_past, ":id": id_offset },
+        )
+        .expect("set offset timestamp");
+
+        assert!(
+            check_if_transaction_is_expired_by_idempotency_key(&conn, "k-rfc3339", account_id).expect("check rfc3339"),
+            "RFC3339 timestamp in the past must be detected as expired",
+        );
+        assert!(
+            check_if_transaction_is_expired_by_idempotency_key(&conn, "k-offset", account_id).expect("check offset"),
+            "+04:00 timestamp representing 1h ago in UTC must be detected as expired",
+        );
+
+        let expired_ids: Vec<String> = find_expired_pending_transactions(&conn)
+            .expect("find expired")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert!(expired_ids.contains(&id_rfc3339));
+        assert!(expired_ids.contains(&id_offset));
+    }
 }
